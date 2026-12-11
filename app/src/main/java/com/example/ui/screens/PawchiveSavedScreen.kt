@@ -1,7 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -35,6 +33,7 @@ import com.example.network.PawchiveScraper
 import com.example.ui.MainViewModel
 import com.example.ui.ScreenState
 import com.example.ui.components.AppMotion
+import com.example.ui.components.ElasticTabHorizontalPager
 import com.example.ui.components.GroupedCard
 import com.example.ui.components.LocalBottomSheetDismiss
 import com.example.ui.components.OnlyhavenModelRow
@@ -45,9 +44,11 @@ import com.example.ui.components.SettingsDivider
 import com.example.ui.components.SettingsModalBottomSheet
 import com.example.ui.components.SettingsSectionHeader
 import com.example.ui.components.SettingsTokens
+import com.example.ui.components.SlidingCapsuleTabBar
 import com.example.ui.components.rememberRestorableLazyGridState
 import com.example.ui.components.rememberRestorableLazyListState
 import com.example.ui.components.rememberSettingsColors
+import com.example.ui.components.rememberSyncedTabPagerState
 import com.example.ui.components.scrollToTopAndReset
 import com.example.ui.theme.LocalAccentColor
 import com.example.ui.theme.LocalVaultPalette
@@ -110,6 +111,12 @@ fun PawchiveSavedScreen(
     val currentSort by viewModel.pawchiveSavedSortOption.collectAsStateWithLifecycle()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Creators, 1 = Posts
+    val (pagerState, selectSavedTab) = rememberSyncedTabPagerState(
+        selectedTab = selectedTab,
+        pageCount = 2,
+        onTabSelected = { selectedTab = it }
+    )
+    val displayTab = if (pagerState.isScrollInProgress) pagerState.targetPage else selectedTab
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var isSearchExpanded by remember { mutableStateOf(searchQuery.isNotEmpty()) }
     var showSortSheet by remember { mutableStateOf(false) }
@@ -251,7 +258,7 @@ fun PawchiveSavedScreen(
                             onExitScreen = { viewModel.navigateBack() }
                         )
                     },
-                    searchPlaceholder = if (selectedTab == 0) {
+                    searchPlaceholder = if (displayTab == 0) {
                         "Search saved creators..."
                     } else {
                         "Search saved posts..."
@@ -270,28 +277,28 @@ fun PawchiveSavedScreen(
                     .padding(padding),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                com.example.ui.components.SlidingCapsuleTabBar(
+                SlidingCapsuleTabBar(
                     tabs = remember {
                         listOf(
                             "Creators" to AppIconRole.ACTOR,
                             "Posts" to AppIconRole.GALLERY
                         )
                     },
-                    selectedIndex = selectedTab,
-                    onSelectTab = { selectedTab = it },
+                    selectedIndex = displayTab,
+                    onSelectTab = selectSavedTab,
                     colors = settingsColors,
-                    testTagPrefix = "pawchive_saved_tab"
+                    testTagPrefix = "pawchive_saved_tab",
+                    pagerState = pagerState
                 )
 
                 // Tab Content Area
                 Box(modifier = Modifier.fillMaxSize()) {
-                    AnimatedContent(
-                        targetState = selectedTab,
-                        transitionSpec = {
-                            AppMotion.DefaultFadeIn togetherWith AppMotion.DefaultFadeOut
-                        },
-                        label = "pawchive_saved_tab_content",
-                        modifier = Modifier.fillMaxSize()
+                    ElasticTabHorizontalPager(
+                        state = pagerState,
+                        pageCount = 2,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("pawchive_saved_pager")
                     ) { tab ->
                         if (tab == 0) {
                             if (filteredCreators.isEmpty()) {
@@ -470,7 +477,8 @@ fun PawchiveSavedScreen(
 
                     val showScrollToTop by remember {
                         derivedStateOf {
-                            if (selectedTab == 0) {
+                            val currentTab = if (pagerState.isScrollInProgress) pagerState.targetPage else pagerState.currentPage
+                            if (currentTab == 0) {
                                 creatorsListState.firstVisibleItemIndex > 2 ||
                                     (creatorsListState.firstVisibleItemIndex > 0 && creatorsListState.firstVisibleItemScrollOffset > 80)
                             } else {
@@ -484,7 +492,7 @@ fun PawchiveSavedScreen(
                         visible = showScrollToTop,
                         onClick = {
                             coroutineScope.launch {
-                                if (selectedTab == 0) {
+                                if (displayTab == 0) {
                                     creatorsListState.scrollToTopAndReset(creatorsScrollKey, viewModel)
                                 } else {
                                     postsGridState.scrollToTopAndReset(postsScrollKey, viewModel)

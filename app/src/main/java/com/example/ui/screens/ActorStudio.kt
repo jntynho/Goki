@@ -2,13 +2,8 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,7 +12,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,12 +21,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -43,10 +33,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,9 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -70,15 +56,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.ActorStudioTab
 import com.example.ui.MainViewModel
 import com.example.ui.ScreenState
-import com.example.ui.components.AppMotion
+import com.example.ui.components.ElasticTabHorizontalPager
 import com.example.ui.components.GroupedCard
 import com.example.ui.components.SettingsCircleIconButton
 import com.example.ui.components.SettingsColors
 import com.example.ui.components.SettingsTokens
+import com.example.ui.components.SlidingCapsuleTabBar
 import com.example.ui.components.TopheadInlineSearchFocusEffect
 import com.example.ui.components.TopheadInlineSearchRow
 import com.example.ui.components.rememberRestorableLazyListState
 import com.example.ui.components.rememberSettingsColors
+import com.example.ui.components.rememberSyncedTabPagerState
 import com.example.ui.components.scrollToTopAndReset
 import com.example.ui.components.topheadInlineSearchTransitionSpec
 import com.example.ui.theme.LocalAccentColor
@@ -86,8 +74,6 @@ import com.example.ui.theme.icons.AppIconRole
 import com.example.ui.theme.icons.AppIconStyle
 import com.example.ui.theme.icons.LocalAppIconStyle
 import com.example.ui.theme.icons.appIcon
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.launch
 
 /**
  * Unified Directory management screen combining Actors and Studios into a single
@@ -102,7 +88,6 @@ fun ActorStudioScreen(
 ) {
     val settingsColors = rememberSettingsColors()
     val accent = LocalAccentColor.current
-    val coroutineScope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
 
     val currentIconStyle = LocalAppIconStyle.current
@@ -129,42 +114,20 @@ fun ActorStudioScreen(
     val studioLogoConfigs by viewModel.studioLogoConfigsMap.collectAsStateWithLifecycle()
     val studioSortOption by viewModel.studioManagementSort.collectAsStateWithLifecycle()
 
-    val pagerState = rememberPagerState(
-        initialPage = viewModelActiveTab.ordinal,
-        pageCount = { ActorStudioTab.entries.size }
-    )
-    var isProgrammaticPageSync by remember { mutableStateOf(false) }
-
-    // Sync external tab selection (e.g. deep-links or pill tap) -> HorizontalPager
-    LaunchedEffect(viewModelActiveTab) {
-        val targetIndex = viewModelActiveTab.ordinal
-        if (pagerState.currentPage != targetIndex) {
-            isProgrammaticPageSync = true
-            try {
-                if (isActorStudioActive) {
-                    pagerState.animateScrollToPage(
-                        page = targetIndex,
-                        animationSpec = AppMotion.DefaultFloatSpec
-                    )
-                } else {
-                    pagerState.scrollToPage(targetIndex)
-                }
-            } finally {
-                isProgrammaticPageSync = false
+    val (pagerState, selectDirectoryTab) = rememberSyncedTabPagerState(
+        selectedTab = viewModelActiveTab.ordinal,
+        pageCount = ActorStudioTab.entries.size,
+        isScreenActive = isActorStudioActive,
+        onTabSelected = { pageIndex ->
+            val tab = ActorStudioTab.entries.getOrElse(pageIndex) { ActorStudioTab.ACTORS }
+            if (tab != viewModelActiveTab) {
+                viewModel.setActorStudioActiveTab(tab)
             }
         }
-    }
+    )
 
-    // Sync user swipe -> ViewModel (ignored while programmatic tab scroll is active)
-    LaunchedEffect(pagerState.settledPage, isProgrammaticPageSync) {
-        if (isProgrammaticPageSync || pagerState.isScrollInProgress) return@LaunchedEffect
-        val settledTab = ActorStudioTab.entries.getOrElse(pagerState.settledPage) { ActorStudioTab.ACTORS }
-        if (settledTab != viewModelActiveTab && pagerState.targetPage == pagerState.settledPage) {
-            viewModel.setActorStudioActiveTab(settledTab)
-        }
-    }
-
-    val activePageTab = if (pagerState.currentPage == 0) ActorStudioTab.ACTORS else ActorStudioTab.STUDIOS
+    val displayTabIndex = if (pagerState.isScrollInProgress) pagerState.targetPage else pagerState.currentPage
+    val activePageTab = if (displayTabIndex == 0) ActorStudioTab.ACTORS else ActorStudioTab.STUDIOS
 
     // Independent per-page search queries with shared slide-down capsule search tray
     var actorsSearchQuery by rememberSaveable { mutableStateOf("") }
@@ -347,44 +310,25 @@ fun ActorStudioScreen(
                         colors = settingsColors
                     )
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .widthIn(max = 600.dp)
-                            .padding(
-                                start = SettingsTokens.PageGutter,
-                                end = SettingsTokens.PageGutter,
-                                top = 4.dp,
-                                bottom = 12.dp
+                    SlidingCapsuleTabBar(
+                        tabs = remember {
+                            listOf(
+                                "Actors" to AppIconRole.ACTOR,
+                                "Studios" to AppIconRole.STUDIO
                             )
-                    ) {
-                        ActorStudioSegmentedSwitcher(
-                            actorsCount = javFilteredActors.size,
-                            studiosCount = studios.size,
-                            pagerProgressProvider = {
-                                (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, 1f)
-                            },
-                            isPagerScrollInProgress = pagerState.isScrollInProgress,
-                            pagerInteractionSource = pagerState.interactionSource,
-                            activeTab = activePageTab,
-                            onSelectTab = { targetTab ->
-                                viewModel.setActorStudioActiveTab(targetTab)
-                                coroutineScope.launch {
-                                    pagerState.animateScrollToPage(
-                                        page = targetTab.ordinal,
-                                        animationSpec = AppMotion.DefaultFloatSpec
-                                    )
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
+                        },
+                        selectedIndex = activePageTab.ordinal,
+                        onSelectTab = selectDirectoryTab,
+                        colors = settingsColors,
+                        testTagPrefix = "actor_studio_tab",
+                        pagerState = pagerState
+                    )
                 }
             }
         ) { padding ->
-            HorizontalPager(
+            ElasticTabHorizontalPager(
                 state = pagerState,
-                beyondViewportPageCount = 1,
+                pageCount = ActorStudioTab.entries.size,
                 modifier = Modifier
                     .fillMaxSize()
                     .background(settingsColors.background)
@@ -728,146 +672,6 @@ internal fun DirectoryEmptyStateCard(
                             fontSize = 14.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ActorStudioSegmentedSwitcher(
-    @Suppress("UNUSED_PARAMETER")
-    actorsCount: Int,
-    @Suppress("UNUSED_PARAMETER")
-    studiosCount: Int,
-    pagerProgressProvider: () -> Float,
-    isPagerScrollInProgress: Boolean,
-    pagerInteractionSource: androidx.compose.foundation.interaction.InteractionSource,
-    activeTab: ActorStudioTab,
-    onSelectTab: (ActorStudioTab) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val settingsColors = rememberSettingsColors()
-    val haptic = LocalHapticFeedback.current
-    val isUserDraggingPager by pagerInteractionSource.collectIsDraggedAsState()
-
-    val slideProgress = remember { Animatable(activeTab.ordinal.toFloat()) }
-    var tapTargetTab by remember { mutableStateOf<ActorStudioTab?>(null) }
-    val effectiveSelectedTab = tapTargetTab ?: activeTab
-
-    LaunchedEffect(isUserDraggingPager) {
-        if (isUserDraggingPager && tapTargetTab != null) {
-            tapTargetTab = null
-        }
-    }
-
-    LaunchedEffect(tapTargetTab) {
-        val targetTab = tapTargetTab ?: return@LaunchedEffect
-        slideProgress.animateTo(
-            targetValue = targetTab.ordinal.toFloat(),
-            animationSpec = AppMotion.DefaultFloatSpec
-        )
-    }
-
-    LaunchedEffect(isPagerScrollInProgress, activeTab) {
-        if (!isPagerScrollInProgress && tapTargetTab != null && activeTab == tapTargetTab) {
-            tapTargetTab = null
-        }
-    }
-
-    LaunchedEffect(isUserDraggingPager, tapTargetTab) {
-        if (isUserDraggingPager && tapTargetTab == null) {
-            snapshotFlow { pagerProgressProvider() }
-                .distinctUntilChanged()
-                .collect { progress ->
-                    slideProgress.snapTo(progress)
-                }
-        }
-    }
-
-    LaunchedEffect(activeTab, isUserDraggingPager, tapTargetTab) {
-        if (!isUserDraggingPager && tapTargetTab == null) {
-            val target = activeTab.ordinal.toFloat()
-            if (kotlin.math.abs(slideProgress.value - target) > 0.001f) {
-                slideProgress.animateTo(
-                    targetValue = target,
-                    animationSpec = AppMotion.DefaultFloatSpec
-                )
-            }
-        }
-    }
-
-    // Identical flat 44dp Settings-styled capsule pill switcher used in Pawchive & Onlyhaven
-    val indicatorBias = (slideProgress.value.coerceIn(0f, 1f) * 2f) - 1f
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .clip(CircleShape)
-            .background(settingsColors.cardContainer)
-            .padding(4.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(0.5f)
-                .fillMaxHeight()
-                .align(androidx.compose.ui.BiasAlignment(indicatorBias, 0f))
-                .clip(CircleShape)
-                .background(settingsColors.buttonContainer)
-        )
-
-        Row(modifier = Modifier.fillMaxSize()) {
-            val tabs = listOf(
-                Triple(ActorStudioTab.ACTORS, "Actors", AppIconRole.ACTOR),
-                Triple(ActorStudioTab.STUDIOS, "Studios", AppIconRole.STUDIO)
-            )
-            tabs.forEach { (tab, label, iconRole) ->
-                val isSelected = effectiveSelectedTab == tab
-                val contentColor by animateColorAsState(
-                    targetValue = if (isSelected) settingsColors.textPrimary else settingsColors.textSecondary,
-                    animationSpec = AppMotion.DefaultColorSpec,
-                    label = "directory_pill_tab_color_${tab.name}"
-                )
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clip(CircleShape)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            role = Role.Tab,
-                            onClick = {
-                                if (effectiveSelectedTab != tab) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    tapTargetTab = tab
-                                    onSelectTab(tab)
-                                }
-                            }
-                        )
-                        .testTag("actor_studio_tab_${label.lowercase()}"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = appIcon(iconRole, isActive = isSelected),
-                            contentDescription = null,
-                            tint = contentColor,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = label,
-                            color = contentColor,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                            fontSize = 13.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }

@@ -1,7 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -29,6 +27,7 @@ import com.example.network.OnlyhavenSavedPost
 import com.example.ui.MainViewModel
 import com.example.ui.ScreenState
 import com.example.ui.components.AppMotion
+import com.example.ui.components.ElasticTabHorizontalPager
 import com.example.ui.components.GroupedCard
 import com.example.ui.components.LocalBottomSheetDismiss
 import com.example.ui.components.OnlyhavenMediaGridItem
@@ -40,9 +39,11 @@ import com.example.ui.components.SettingsDivider
 import com.example.ui.components.SettingsModalBottomSheet
 import com.example.ui.components.SettingsSectionHeader
 import com.example.ui.components.SettingsTokens
+import com.example.ui.components.SlidingCapsuleTabBar
 import com.example.ui.components.rememberRestorableLazyGridState
 import com.example.ui.components.rememberRestorableLazyListState
 import com.example.ui.components.rememberSettingsColors
+import com.example.ui.components.rememberSyncedTabPagerState
 import com.example.ui.components.scrollToTopAndReset
 import com.example.ui.theme.LocalAccentColor
 import com.example.ui.theme.LocalVaultPalette
@@ -79,6 +80,12 @@ fun SavedCreatorsScreen(
     val currentSort by viewModel.savedSortOption.collectAsStateWithLifecycle()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Model, 1 = Image, 2 = Video
+    val (pagerState, selectSavedTab) = rememberSyncedTabPagerState(
+        selectedTab = selectedTab,
+        pageCount = 3,
+        onTabSelected = { selectedTab = it }
+    )
+    val displayTab = if (pagerState.isScrollInProgress) pagerState.targetPage else selectedTab
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var isSearchExpanded by rememberSaveable { mutableStateOf(false) }
     var showSortSheet by remember { mutableStateOf(false) }
@@ -212,7 +219,7 @@ fun SavedCreatorsScreen(
             containerColor = settingsColors.background,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
-                val searchPlaceholder = when (selectedTab) {
+                val searchPlaceholder = when (displayTab) {
                     0 -> "Search saved creators..."
                     1 -> "Search saved images..."
                     else -> "Search saved videos..."
@@ -258,7 +265,7 @@ fun SavedCreatorsScreen(
                     .padding(padding),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                com.example.ui.components.SlidingCapsuleTabBar(
+                SlidingCapsuleTabBar(
                     tabs = remember {
                         listOf(
                             "Creator" to AppIconRole.ACTOR,
@@ -266,21 +273,21 @@ fun SavedCreatorsScreen(
                             "Video" to AppIconRole.VIDEOCAM
                         )
                     },
-                    selectedIndex = selectedTab,
-                    onSelectTab = { selectedTab = it },
+                    selectedIndex = displayTab,
+                    onSelectTab = selectSavedTab,
                     colors = settingsColors,
-                    testTagPrefix = "saved_tab"
+                    testTagPrefix = "saved_tab",
+                    pagerState = pagerState
                 )
 
                 // Tab Content Area
                 Box(modifier = Modifier.fillMaxSize()) {
-                    AnimatedContent(
-                        targetState = selectedTab,
-                        transitionSpec = {
-                            AppMotion.DefaultFadeIn togetherWith AppMotion.DefaultFadeOut
-                        },
-                        label = "saved_onlyhaven_tab_content",
-                        modifier = Modifier.fillMaxSize()
+                    ElasticTabHorizontalPager(
+                        state = pagerState,
+                        pageCount = 3,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("saved_onlyhaven_pager")
                     ) { tab ->
                         when (tab) {
                             0 -> {
@@ -476,7 +483,8 @@ fun SavedCreatorsScreen(
 
                     val showScrollToTop by remember {
                         derivedStateOf {
-                            when (selectedTab) {
+                            val currentTab = if (pagerState.isScrollInProgress) pagerState.targetPage else pagerState.currentPage
+                            when (currentTab) {
                                 0 -> creatorsListState.firstVisibleItemIndex > 2 ||
                                     (creatorsListState.firstVisibleItemIndex > 0 && creatorsListState.firstVisibleItemScrollOffset > 80)
                                 1 -> imagesGridState.firstVisibleItemIndex > 5
@@ -489,7 +497,7 @@ fun SavedCreatorsScreen(
                         visible = showScrollToTop,
                         onClick = {
                             coroutineScope.launch {
-                                when (selectedTab) {
+                                when (displayTab) {
                                     0 -> creatorsListState.scrollToTopAndReset(creatorsScrollKey, viewModel)
                                     1 -> imagesGridState.scrollToTopAndReset(imagesScrollKey, viewModel)
                                     else -> videosGridState.scrollToTopAndReset(videosScrollKey, viewModel)
@@ -508,7 +516,7 @@ fun SavedCreatorsScreen(
         if (selectedPreviewCreator != null && selectedPreviewPost != null) {
             val postItem = selectedPreviewPost!!.mediaItem
             val postAttachments = postItem.postAttachments.ifEmpty { listOf(postItem) }
-            val initialAttachmentIndex = when (selectedTab) {
+            val initialAttachmentIndex = when (displayTab) {
                 1 -> postAttachments.indexOfFirst { it.kind == "image" || it.kind == "gif" }.coerceAtLeast(0)
                 2 -> postAttachments.indexOfFirst { it.kind == "video" }.coerceAtLeast(0)
                 else -> 0

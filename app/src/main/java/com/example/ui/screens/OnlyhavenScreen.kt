@@ -40,6 +40,7 @@ import com.example.network.OnlyhavenSortMode
 import com.example.ui.MainViewModel
 import com.example.ui.ScreenState
 import com.example.ui.components.AppMotion
+import com.example.ui.components.ElasticTabHorizontalPager
 import com.example.ui.components.HeaderActionIconButton
 import com.example.ui.components.OnlyhavenCreatorsFilterBottomSheet
 import com.example.ui.components.OnlyhavenModelRow
@@ -53,11 +54,13 @@ import com.example.ui.components.SettingsCircleIconButton
 import com.example.ui.components.SettingsColors
 import com.example.ui.components.SettingsSectionHeader
 import com.example.ui.components.SettingsTokens
+import com.example.ui.components.SlidingCapsuleTabBar
 import com.example.ui.components.TopheadInlineSearchFocusEffect
 import com.example.ui.components.TopheadInlineSearchRow
 import com.example.ui.components.rememberRestorableLazyGridState
 import com.example.ui.components.rememberRestorableLazyListState
 import com.example.ui.components.rememberSettingsColors
+import com.example.ui.components.rememberSyncedTabPagerState
 import com.example.ui.components.scrollToTopAndReset
 import com.example.ui.components.topheadInlineSearchTransitionSpec
 import com.example.ui.theme.LocalAccentColor
@@ -77,6 +80,12 @@ fun OnlyhavenScreen(
     val coroutineScope = rememberCoroutineScope()
 
     val activeTab by viewModel.onlyhavenActiveTab.collectAsStateWithLifecycle()
+    val (pagerState, selectOnlyhavenTab) = rememberSyncedTabPagerState(
+        selectedTab = activeTab,
+        pageCount = 2,
+        onTabSelected = { viewModel.setOnlyhavenActiveTab(it) }
+    )
+    val displayTab = if (pagerState.isScrollInProgress) pagerState.targetPage else activeTab
 
     // Creators tab state
     val creators by viewModel.onlyhavenCreators.collectAsStateWithLifecycle()
@@ -104,12 +113,16 @@ fun OnlyhavenScreen(
     val postMediaFilter by viewModel.onlyhavenPostMediaFilter.collectAsStateWithLifecycle()
     val postGridColumns by viewModel.onlyhavenPostGridColumns.collectAsStateWithLifecycle()
 
+    var hasRequestedInitialPostsLoad by remember {
+        mutableStateOf(posts.isNotEmpty() || activeTab == 1 || isPostsLoading)
+    }
+
     val savedCreators by viewModel.savedOnlyhavenCreators.collectAsStateWithLifecycle()
     val savedCreatorKeys = remember(savedCreators) {
         savedCreators.map { "${it.service}_${it.id}" }.toSet()
     }
 
-    val currentSearchQuery = if (activeTab == 0) creatorSearchQuery else postSearchQuery
+    val currentSearchQuery = if (displayTab == 0) creatorSearchQuery else postSearchQuery
     var showSortMenu by remember { mutableStateOf(false) }
     var isSearchExpanded by remember { mutableStateOf(currentSearchQuery.isNotEmpty()) }
     var selectedPreviewPost by remember { mutableStateOf<OnlyhavenGlobalPost?>(null) }
@@ -119,7 +132,7 @@ fun OnlyhavenScreen(
     }
 
     val hasActiveFilterDot = remember(
-        activeTab,
+        displayTab,
         creatorSortMode,
         creatorServiceFilter,
         creatorGenderFilter,
@@ -129,7 +142,7 @@ fun OnlyhavenScreen(
         postGenderFilter,
         postGridColumns
     ) {
-        if (activeTab == 0) {
+        if (displayTab == 0) {
             creatorSortMode != OnlyhavenSortMode.POPULARITY ||
                 creatorServiceFilter != OnlyhavenServiceFilter.ALL ||
                 creatorGenderFilter != OnlyhavenGenderFilter.WOMAN
@@ -171,8 +184,8 @@ fun OnlyhavenScreen(
     )
 
     // Sync search bar expansion when switching tabs
-    LaunchedEffect(activeTab) {
-        val tabQuery = if (activeTab == 0) creatorSearchQuery else postSearchQuery
+    LaunchedEffect(displayTab) {
+        val tabQuery = if (displayTab == 0) creatorSearchQuery else postSearchQuery
         if (tabQuery.isNotEmpty()) {
             isSearchExpanded = true
         }
@@ -184,9 +197,9 @@ fun OnlyhavenScreen(
         when {
             selectedPreviewPost != null -> selectedPreviewPost = null
             else -> {
-                if (activeTab == 0 && creatorSearchQuery.isNotEmpty()) {
+                if (displayTab == 0 && creatorSearchQuery.isNotEmpty()) {
                     viewModel.setOnlyhavenSearchQuery("")
-                } else if (activeTab == 1 && postSearchQuery.isNotEmpty()) {
+                } else if (displayTab == 1 && postSearchQuery.isNotEmpty()) {
                     viewModel.setOnlyhavenPostSearchQuery("")
                 }
                 isSearchExpanded = false
@@ -203,7 +216,14 @@ fun OnlyhavenScreen(
             viewModel.loadOnlyhavenCreators(page = 1)
         }
         if (activeTab == 1 && posts.isEmpty() && !isPostsLoading) {
+            hasRequestedInitialPostsLoad = true
             viewModel.loadOnlyhavenPosts(page = 1)
+        }
+    }
+
+    LaunchedEffect(activeTab, pagerState.targetPage) {
+        if (activeTab == 1 || pagerState.targetPage == 1) {
+            hasRequestedInitialPostsLoad = true
         }
     }
 
@@ -304,7 +324,7 @@ fun OnlyhavenScreen(
                     isSearchExpanded = isSearchExpanded,
                     searchQuery = currentSearchQuery,
                     onSearchQueryChange = { newQuery ->
-                        if (activeTab == 0) {
+                        if (displayTab == 0) {
                             viewModel.setOnlyhavenSearchQuery(newQuery)
                         } else {
                             viewModel.setOnlyhavenPostSearchQuery(newQuery)
@@ -312,9 +332,9 @@ fun OnlyhavenScreen(
                     },
                     onToggleSearch = {
                         if (isSearchExpanded) {
-                            if (activeTab == 0 && creatorSearchQuery.isNotEmpty()) {
+                            if (displayTab == 0 && creatorSearchQuery.isNotEmpty()) {
                                 viewModel.setOnlyhavenSearchQuery("")
-                            } else if (activeTab == 1 && postSearchQuery.isNotEmpty()) {
+                            } else if (displayTab == 1 && postSearchQuery.isNotEmpty()) {
                                 viewModel.setOnlyhavenPostSearchQuery("")
                             }
                             isSearchExpanded = false
@@ -326,7 +346,7 @@ fun OnlyhavenScreen(
                     hasActiveFilterDot = hasActiveFilterDot,
                     onOpenPawchive = { viewModel.navigateTo(ScreenState.Pawchive) },
                     onOpenSaved = { viewModel.navigateTo(ScreenState.OnlyhavenSavedCreators) },
-                    searchPlaceholder = if (activeTab == 0) "Search creators..." else "Search posts...",
+                    searchPlaceholder = if (displayTab == 0) "Search creators..." else "Search posts...",
                     colors = settingsColors
                 )
             }
@@ -338,28 +358,28 @@ fun OnlyhavenScreen(
                     .padding(padding),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                com.example.ui.components.SlidingCapsuleTabBar(
+                SlidingCapsuleTabBar(
                     tabs = remember {
                         listOf(
                             "Creators" to AppIconRole.ACTOR,
                             "Posts" to AppIconRole.GALLERY
                         )
                     },
-                    selectedIndex = activeTab,
-                    onSelectTab = { viewModel.setOnlyhavenActiveTab(it) },
+                    selectedIndex = displayTab,
+                    onSelectTab = selectOnlyhavenTab,
                     colors = settingsColors,
-                    testTagPrefix = "onlyhaven_tab"
+                    testTagPrefix = "onlyhaven_tab",
+                    pagerState = pagerState
                 )
 
                 // Main Content Area
                 Box(modifier = Modifier.fillMaxSize()) {
-                    AnimatedContent(
-                        targetState = activeTab,
-                        transitionSpec = {
-                            AppMotion.DefaultFadeIn togetherWith AppMotion.DefaultFadeOut
-                        },
-                        label = "onlyhaven_tab_content",
-                        modifier = Modifier.fillMaxSize()
+                    ElasticTabHorizontalPager(
+                        state = pagerState,
+                        pageCount = 2,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("onlyhaven_pager")
                     ) { tab ->
                         if (tab == 0) {
                             // CREATORS TAB
@@ -569,7 +589,7 @@ fun OnlyhavenScreen(
                         } else {
                             // POSTS TAB (Adaptive 2 / 3 / 4 Column Borderless Grid matching Pawchive)
                             val postsState = when {
-                                isPostsLoading && posts.isEmpty() -> 0
+                                (isPostsLoading || !hasRequestedInitialPostsLoad) && posts.isEmpty() && postsError == null -> 0
                                 postsError != null && posts.isEmpty() -> 1
                                 posts.isEmpty() -> 2
                                 else -> 3
@@ -789,7 +809,8 @@ fun OnlyhavenScreen(
 
                     val showScrollToTop by remember(postGridColumns) {
                         derivedStateOf {
-                            if (activeTab == 0) {
+                            val currentTab = if (pagerState.isScrollInProgress) pagerState.targetPage else pagerState.currentPage
+                            if (currentTab == 0) {
                                 creatorsListState.firstVisibleItemIndex > 2 ||
                                     (creatorsListState.firstVisibleItemIndex > 0 && creatorsListState.firstVisibleItemScrollOffset > 80)
                             } else {
@@ -803,7 +824,7 @@ fun OnlyhavenScreen(
                         visible = showScrollToTop,
                         onClick = {
                             coroutineScope.launch {
-                                if (activeTab == 0) {
+                                if (displayTab == 0) {
                                     creatorsListState.scrollToTopAndReset(creatorsScrollKey, viewModel)
                                 } else {
                                     postsGridState.scrollToTopAndReset(postsScrollKey, viewModel)

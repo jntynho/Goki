@@ -62,6 +62,7 @@ import com.example.network.PawchiveServiceFilter
 import com.example.ui.MainViewModel
 import com.example.ui.ScreenState
 import com.example.ui.components.AppMotion
+import com.example.ui.components.ElasticTabHorizontalPager
 import com.example.ui.components.GroupedCard
 import com.example.ui.components.LocalBottomSheetDismiss
 import com.example.ui.components.OnlyhavenModelRow
@@ -76,11 +77,13 @@ import com.example.ui.components.SettingsModalBottomSheet
 import com.example.ui.components.SettingsSectionHeader
 import com.example.ui.components.SettingsTokens
 import com.example.ui.components.ShimmerBrush
+import com.example.ui.components.SlidingCapsuleTabBar
 import com.example.ui.components.formatOnlyhavenServiceLabel
 import com.example.ui.components.rememberRestorableLazyGridState
 import com.example.ui.components.rememberRestorableLazyListState
 import com.example.ui.components.rememberSceneCoverRevealAlpha
 import com.example.ui.components.rememberSettingsColors
+import com.example.ui.components.rememberSyncedTabPagerState
 import com.example.ui.components.scrollToTopAndReset
 import com.example.ui.theme.LocalAccentColor
 import com.example.ui.theme.LocalVaultPalette
@@ -103,6 +106,12 @@ fun PawchiveScreen(
     val coroutineScope = rememberCoroutineScope()
 
     val activeTab by viewModel.pawchiveActiveTab.collectAsStateWithLifecycle() // 0 = Creators, 1 = Posts
+    val (pagerState, selectPawchiveTab) = rememberSyncedTabPagerState(
+        selectedTab = activeTab,
+        pageCount = 2,
+        onTabSelected = { viewModel.setPawchiveActiveTab(it) }
+    )
+    val displayTab = if (pagerState.isScrollInProgress) pagerState.targetPage else activeTab
 
     // Creators State
     val creators by viewModel.pawchiveCreators.collectAsStateWithLifecycle()
@@ -127,11 +136,18 @@ fun PawchiveScreen(
     val postServiceFilter by viewModel.pawchivePostServiceFilter.collectAsStateWithLifecycle()
     val postGridColumns by viewModel.pawchivePostGridColumns.collectAsStateWithLifecycle()
 
+    var hasRequestedInitialCreatorsLoad by remember {
+        mutableStateOf(creators.isNotEmpty() || activeTab == 0 || isCreatorsLoading)
+    }
+    var hasRequestedInitialPostsLoad by remember {
+        mutableStateOf(posts.isNotEmpty() || activeTab == 1 || isPostsLoading)
+    }
+
     // Saved State (independent Pawchive store)
     val savedCreators by viewModel.savedPawchiveCreators.collectAsStateWithLifecycle()
     val savedCreatorKeys by viewModel.savedPawchiveCreatorKeys.collectAsStateWithLifecycle()
 
-    val currentSearchQuery = if (activeTab == 0) creatorSearchQuery else postSearchQuery
+    val currentSearchQuery = if (displayTab == 0) creatorSearchQuery else postSearchQuery
     var isSearchExpanded by remember { mutableStateOf(currentSearchQuery.isNotEmpty()) }
     var showSortSheet by remember { mutableStateOf(false) }
     var selectedPreviewPost by remember { mutableStateOf<PawchivePostEntry?>(null) }
@@ -173,12 +189,26 @@ fun PawchiveScreen(
     val transitionSettledState = com.example.ui.components.LocalScreenTransitionSettledState.current
 
     LaunchedEffect(activeTab) {
-        if (activeTab == 0 && creators.isEmpty() && !isCreatorsLoading) {
-            com.example.ui.components.awaitScreenTransitionSettled(transitionSettledState)
-            viewModel.loadPawchiveCreators(page = 1)
-        } else if (activeTab == 1 && posts.isEmpty() && !isPostsLoading) {
-            com.example.ui.components.awaitScreenTransitionSettled(transitionSettledState)
-            viewModel.loadPawchivePosts(page = 1)
+        if (activeTab == 0) {
+            hasRequestedInitialCreatorsLoad = true
+            if (creators.isEmpty() && !isCreatorsLoading) {
+                com.example.ui.components.awaitScreenTransitionSettled(transitionSettledState)
+                viewModel.loadPawchiveCreators(page = 1)
+            }
+        } else if (activeTab == 1) {
+            hasRequestedInitialPostsLoad = true
+            if (posts.isEmpty() && !isPostsLoading) {
+                com.example.ui.components.awaitScreenTransitionSettled(transitionSettledState)
+                viewModel.loadPawchivePosts(page = 1)
+            }
+        }
+    }
+
+    LaunchedEffect(pagerState.targetPage) {
+        if (pagerState.targetPage == 0) {
+            hasRequestedInitialCreatorsLoad = true
+        } else if (pagerState.targetPage == 1) {
+            hasRequestedInitialPostsLoad = true
         }
     }
 
@@ -274,7 +304,7 @@ fun PawchiveScreen(
             isSearchExpanded = isSearchExpanded,
             searchQuery = currentSearchQuery,
             onClearSearch = {
-                if (activeTab == 0) {
+                if (displayTab == 0) {
                     viewModel.setPawchiveCreatorSearchQuery("")
                 } else {
                     viewModel.setPawchivePostSearchQuery("")
@@ -299,7 +329,7 @@ fun PawchiveScreen(
                     isSearchExpanded = isSearchExpanded,
                     searchQuery = currentSearchQuery,
                     onSearchQueryChange = { newQuery ->
-                        if (activeTab == 0) {
+                        if (displayTab == 0) {
                             viewModel.setPawchiveCreatorSearchQuery(newQuery)
                         } else {
                             viewModel.setPawchivePostSearchQuery(newQuery)
@@ -307,9 +337,9 @@ fun PawchiveScreen(
                     },
                     onToggleSearch = {
                         if (isSearchExpanded) {
-                            if (activeTab == 0 && creatorSearchQuery.isNotEmpty()) {
+                            if (displayTab == 0 && creatorSearchQuery.isNotEmpty()) {
                                 viewModel.setPawchiveCreatorSearchQuery("")
-                            } else if (activeTab == 1 && postSearchQuery.isNotEmpty()) {
+                            } else if (displayTab == 1 && postSearchQuery.isNotEmpty()) {
                                 viewModel.setPawchivePostSearchQuery("")
                             }
                             isSearchExpanded = false
@@ -326,7 +356,7 @@ fun PawchiveScreen(
                             isSearchExpanded = isSearchExpanded,
                             searchQuery = currentSearchQuery,
                             onClearSearch = {
-                                if (activeTab == 0) {
+                                if (displayTab == 0) {
                                     viewModel.setPawchiveCreatorSearchQuery("")
                                 } else {
                                     viewModel.setPawchivePostSearchQuery("")
@@ -337,7 +367,7 @@ fun PawchiveScreen(
                             onExitScreen = { viewModel.navigateBack() }
                         )
                     },
-                    searchPlaceholder = if (activeTab == 0) "Search creators..." else "Search posts...",
+                    searchPlaceholder = if (displayTab == 0) "Search creators..." else "Search posts...",
                     searchToggleTestTag = "pawchive_search_toggle_button",
                     searchInputTestTag = "pawchive_search_input",
                     accent = accent,
@@ -352,33 +382,33 @@ fun PawchiveScreen(
                     .padding(padding),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                com.example.ui.components.SlidingCapsuleTabBar(
+                SlidingCapsuleTabBar(
                     tabs = remember {
                         listOf(
                             "Creators" to AppIconRole.ACTOR,
                             "Posts" to AppIconRole.GALLERY
                         )
                     },
-                    selectedIndex = activeTab,
-                    onSelectTab = { viewModel.setPawchiveActiveTab(it) },
+                    selectedIndex = displayTab,
+                    onSelectTab = selectPawchiveTab,
                     colors = settingsColors,
-                    testTagPrefix = "pawchive_tab"
+                    testTagPrefix = "pawchive_tab",
+                    pagerState = pagerState
                 )
 
                 // Main Content Area
                 Box(modifier = Modifier.fillMaxSize()) {
-                    AnimatedContent(
-                        targetState = activeTab,
-                        transitionSpec = {
-                            AppMotion.DefaultFadeIn togetherWith AppMotion.DefaultFadeOut
-                        },
-                        label = "pawchive_tab_content",
-                        modifier = Modifier.fillMaxSize()
+                    ElasticTabHorizontalPager(
+                        state = pagerState,
+                        pageCount = 2,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("pawchive_pager")
                     ) { tab ->
                         if (tab == 0) {
                             // CREATORS TAB
                             val creatorsState = when {
-                                isCreatorsLoading && creators.isEmpty() -> 0
+                                (isCreatorsLoading || !hasRequestedInitialCreatorsLoad) && creators.isEmpty() && creatorsError == null -> 0
                                 creatorsError != null && creators.isEmpty() -> 1
                                 creators.isEmpty() -> 2
                                 else -> 3
@@ -576,7 +606,7 @@ fun PawchiveScreen(
                         } else {
                             // POSTS TAB (Adaptive 2 / 3 / 4 Column Grid in Settings Design Language)
                             val postsState = when {
-                                isPostsLoading && posts.isEmpty() -> 0
+                                (isPostsLoading || !hasRequestedInitialPostsLoad) && posts.isEmpty() && postsError == null -> 0
                                 postsError != null && posts.isEmpty() -> 1
                                 posts.isEmpty() -> 2
                                 else -> 3
@@ -803,7 +833,8 @@ fun PawchiveScreen(
 
                     val showScrollToTop by remember(postGridColumns) {
                         derivedStateOf {
-                            if (activeTab == 0) {
+                            val currentTab = if (pagerState.isScrollInProgress) pagerState.targetPage else pagerState.currentPage
+                            if (currentTab == 0) {
                                 creatorsListState.firstVisibleItemIndex > 2 ||
                                     (creatorsListState.firstVisibleItemIndex > 0 && creatorsListState.firstVisibleItemScrollOffset > 80)
                             } else {
@@ -817,7 +848,7 @@ fun PawchiveScreen(
                         visible = showScrollToTop,
                         onClick = {
                             coroutineScope.launch {
-                                if (activeTab == 0) {
+                                if (displayTab == 0) {
                                     creatorsListState.scrollToTopAndReset(creatorsScrollKey, viewModel)
                                 } else {
                                     postsGridState.scrollToTopAndReset(postsScrollKey, viewModel)

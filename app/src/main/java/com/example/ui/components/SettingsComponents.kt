@@ -10,9 +10,12 @@ import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -22,8 +25,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -38,6 +43,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerScope
+import androidx.compose.foundation.pager.PagerSnapDistance
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -46,12 +57,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -61,8 +77,11 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -73,6 +92,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.lerp
 import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
 import coil.request.ImageRequest
@@ -90,6 +110,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import com.example.ui.theme.icons.AppIconRole
 import com.example.ui.theme.icons.appIcon
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Flat, lightweight spacing and geometry tokens for the redesigned Settings UI.
@@ -984,6 +1008,229 @@ fun SettingsCapsuleTextField(
     )
 }
 
+object ElasticTabPagerDefaults {
+    val PageSnapSpec: SpringSpec<Float> = spring(
+        dampingRatio = 0.78f,
+        stiffness = 420f
+    )
+    val PillSpringSpec: SpringSpec<Float> = spring(
+        dampingRatio = 0.74f,
+        stiffness = 400f
+    )
+    val BoundaryReboundSpec: SpringSpec<Float> = spring(
+        dampingRatio = 0.64f,
+        stiffness = 440f
+    )
+}
+
+/**
+ * Coordinates a [PagerState] with an external [selectedTab] state without competing
+ * coroutine animations or mid-fling snap reversals.
+ */
+@Composable
+fun rememberSyncedTabPagerState(
+    selectedTab: Int,
+    pageCount: Int,
+    isScreenActive: Boolean = true,
+    onTabSelected: (Int) -> Unit
+): Pair<PagerState, (Int) -> Unit> {
+    val lastIndex = (pageCount - 1).coerceAtLeast(0)
+    val clampedSelected = selectedTab.coerceIn(0, lastIndex)
+    val pagerState = rememberPagerState(
+        initialPage = clampedSelected,
+        pageCount = { pageCount }
+    )
+    val coroutineScope = rememberCoroutineScope()
+    val currentSelectedTab by rememberUpdatedState(clampedSelected)
+    val currentOnTabSelected by rememberUpdatedState(onTabSelected)
+    var programmaticTargetPage by remember { mutableStateOf<Int?>(null) }
+    var activeScrollJob by remember { mutableStateOf<Job?>(null) }
+    val isDragged by pagerState.interactionSource.collectIsDraggedAsState()
+
+    LaunchedEffect(isDragged) {
+        if (isDragged) {
+            programmaticTargetPage = null
+        }
+    }
+
+    LaunchedEffect(clampedSelected, isScreenActive) {
+        if (programmaticTargetPage == clampedSelected) return@LaunchedEffect
+        if (pagerState.isScrollInProgress && pagerState.targetPage == clampedSelected) {
+            return@LaunchedEffect
+        }
+        if (pagerState.currentPage != clampedSelected) {
+            activeScrollJob?.cancel()
+            programmaticTargetPage = clampedSelected
+            try {
+                if (isScreenActive) {
+                    pagerState.animateScrollToPage(
+                        page = clampedSelected,
+                        animationSpec = ElasticTabPagerDefaults.PageSnapSpec
+                    )
+                } else {
+                    pagerState.scrollToPage(clampedSelected)
+                }
+            } finally {
+                if (programmaticTargetPage == clampedSelected) {
+                    programmaticTargetPage = null
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(pagerState) {
+        snapshotFlow {
+            Triple(
+                pagerState.isScrollInProgress,
+                pagerState.targetPage,
+                pagerState.settledPage
+            )
+        }.collect { (inProgress, targetPage, settledPage) ->
+            if (!inProgress && settledPage == targetPage) {
+                if (programmaticTargetPage == settledPage) {
+                    programmaticTargetPage = null
+                }
+                if (settledPage != currentSelectedTab) {
+                    currentOnTabSelected(settledPage)
+                }
+            }
+        }
+    }
+
+    val selectTab: (Int) -> Unit = remember(pagerState, lastIndex, coroutineScope) {
+        { targetPage ->
+            val clampedTarget = targetPage.coerceIn(0, lastIndex)
+            if (clampedTarget != currentSelectedTab ||
+                pagerState.currentPage != clampedTarget ||
+                pagerState.isScrollInProgress
+            ) {
+                programmaticTargetPage = clampedTarget
+                activeScrollJob?.cancel()
+                activeScrollJob = coroutineScope.launch {
+                    try {
+                        pagerState.animateScrollToPage(
+                            page = clampedTarget,
+                            animationSpec = ElasticTabPagerDefaults.PageSnapSpec
+                        )
+                    } finally {
+                        if (programmaticTargetPage == clampedTarget) {
+                            programmaticTargetPage = null
+                        }
+                    }
+                }
+                if (clampedTarget != currentSelectedTab) {
+                    currentOnTabSelected(clampedTarget)
+                }
+            }
+        }
+    }
+
+    return pagerState to selectTab
+}
+
+@Composable
+fun ElasticTabHorizontalPager(
+    state: PagerState,
+    pageCount: Int,
+    modifier: Modifier = Modifier,
+    userScrollEnabled: Boolean = true,
+    pageSpacing: Dp = 12.dp,
+    pageContent: @Composable PagerScope.(page: Int) -> Unit
+) {
+    val maxPage = (pageCount - 1).coerceAtLeast(0).toFloat()
+    val isDragged by state.interactionSource.collectIsDraggedAsState()
+    val boundaryReboundPx = remember { Animatable(0f) }
+    val reboundVelocityPx = with(LocalDensity.current) { 190.dp.toPx() }
+
+    LaunchedEffect(state, maxPage, reboundVelocityPx) {
+        var prevProgress = (state.currentPage + state.currentPageOffsetFraction).coerceIn(0f, maxPage)
+        var gestureTravel = 0f
+        var reboundJob: Job? = null
+
+        snapshotFlow {
+            Triple(
+                isDragged,
+                state.isScrollInProgress,
+                (state.currentPage + state.currentPageOffsetFraction).coerceIn(0f, maxPage)
+            )
+        }.collect { (dragged, inProgress, progress) ->
+            if (dragged) {
+                reboundJob?.cancel()
+                if (boundaryReboundPx.value != 0f) {
+                    boundaryReboundPx.snapTo(0f)
+                }
+            }
+
+            val delta = progress - prevProgress
+            if (inProgress || dragged) {
+                gestureTravel += abs(delta)
+            }
+
+            if (!dragged && gestureTravel > 0.12f) {
+                if (prevProgress > 0.002f && progress <= 0.002f) {
+                    gestureTravel = 0f
+                    reboundJob?.cancel()
+                    reboundJob = launch {
+                        boundaryReboundPx.snapTo(0f)
+                        boundaryReboundPx.animateTo(
+                            targetValue = 0f,
+                            initialVelocity = reboundVelocityPx,
+                            animationSpec = ElasticTabPagerDefaults.BoundaryReboundSpec
+                        )
+                    }
+                } else if (maxPage > 0f && prevProgress < maxPage - 0.002f && progress >= maxPage - 0.002f) {
+                    gestureTravel = 0f
+                    reboundJob?.cancel()
+                    reboundJob = launch {
+                        boundaryReboundPx.snapTo(0f)
+                        boundaryReboundPx.animateTo(
+                            targetValue = 0f,
+                            initialVelocity = -reboundVelocityPx,
+                            animationSpec = ElasticTabPagerDefaults.BoundaryReboundSpec
+                        )
+                    }
+                }
+            }
+
+            if (!inProgress && !dragged) {
+                gestureTravel = 0f
+            }
+            prevProgress = progress
+        }
+    }
+
+    val flingBehavior = PagerDefaults.flingBehavior(
+        state = state,
+        pagerSnapDistance = PagerSnapDistance.atMost(1),
+        snapAnimationSpec = ElasticTabPagerDefaults.PageSnapSpec
+    )
+
+    HorizontalPager(
+        state = state,
+        beyondViewportPageCount = 1,
+        pageSpacing = pageSpacing,
+        flingBehavior = flingBehavior,
+        userScrollEnabled = userScrollEnabled,
+        modifier = modifier.clipToBounds()
+    ) { page ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val pageOffset = (state.currentPage - page) + state.currentPageOffsetFraction
+                    val absOffset = abs(pageOffset).coerceIn(0f, 1f)
+                    val scale = lerp(1f, 0.968f, absOffset)
+                    scaleX = scale
+                    scaleY = scale
+                    alpha = lerp(1f, 0.76f, absOffset)
+                    translationX = boundaryReboundPx.value
+                }
+        ) {
+            pageContent(page)
+        }
+    }
+}
+
 @Composable
 fun SlidingCapsuleTabBar(
     tabs: List<Pair<String, AppIconRole>>,
@@ -991,19 +1238,70 @@ fun SlidingCapsuleTabBar(
     onSelectTab: (Int) -> Unit,
     colors: SettingsColors,
     testTagPrefix: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    pagerState: PagerState? = null
 ) {
     if (tabs.isEmpty()) return
-    val targetBias = if (tabs.size <= 1) {
-        0f
+    val lastIndex = tabs.lastIndex.coerceAtLeast(0)
+    val clampedSelected = selectedIndex.coerceIn(0, lastIndex)
+    val haptic = LocalHapticFeedback.current
+    val isDraggedState = pagerState?.interactionSource?.collectIsDraggedAsState()
+    val isUserDraggingPager = isDraggedState?.value == true
+    val pillProgress = remember { Animatable(clampedSelected.toFloat()) }
+
+    val effectiveSelectedIndex = if (pagerState != null && pagerState.isScrollInProgress) {
+        pagerState.targetPage.coerceIn(0, lastIndex)
     } else {
-        ((selectedIndex.coerceIn(0, tabs.lastIndex).toFloat() / tabs.lastIndex.toFloat()) * 2f) - 1f
+        clampedSelected
     }
-    val indicatorBias by animateFloatAsState(
-        targetValue = targetBias,
-        animationSpec = AppMotion.DefaultFloatSpec,
-        label = "${testTagPrefix}_bias"
-    )
+
+    if (pagerState != null) {
+        LaunchedEffect(pagerState, lastIndex) {
+            var wasDragged = false
+            var pillAnimJob: Job? = null
+            snapshotFlow {
+                val dragged = isDraggedState?.value == true
+                val progress = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                    .coerceIn(0f, lastIndex.toFloat())
+                val target = if (pagerState.isScrollInProgress) {
+                    pagerState.targetPage.coerceIn(0, lastIndex)
+                } else {
+                    pagerState.settledPage.coerceIn(0, lastIndex)
+                }
+                Triple(dragged, progress, target)
+            }.collect { (dragged, progress, target) ->
+                if (dragged) {
+                    wasDragged = true
+                    pillAnimJob?.cancel()
+                    pillProgress.snapTo(progress)
+                } else {
+                    if (wasDragged) {
+                        wasDragged = false
+                        pillProgress.snapTo(progress)
+                    }
+                    val targetFloat = target.toFloat()
+                    if (abs(pillProgress.targetValue - targetFloat) > 0.001f ||
+                        (!pillProgress.isRunning && abs(pillProgress.value - targetFloat) > 0.001f)
+                    ) {
+                        pillAnimJob?.cancel()
+                        pillAnimJob = launch {
+                            pillProgress.animateTo(
+                                targetValue = targetFloat,
+                                animationSpec = ElasticTabPagerDefaults.PillSpringSpec
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        LaunchedEffect(clampedSelected) {
+            pillProgress.animateTo(
+                targetValue = clampedSelected.toFloat(),
+                animationSpec = ElasticTabPagerDefaults.PillSpringSpec
+            )
+        }
+    }
 
     Box(
         modifier = modifier
@@ -1016,7 +1314,7 @@ fun SlidingCapsuleTabBar(
                 bottom = 12.dp
             )
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(44.dp)
@@ -1024,18 +1322,32 @@ fun SlidingCapsuleTabBar(
                 .background(colors.cardContainer)
                 .padding(4.dp)
         ) {
+            val segmentCount = tabs.size.coerceAtLeast(1)
+            val segmentWidth = maxWidth / segmentCount
+
             Box(
                 modifier = Modifier
-                    .fillMaxWidth(1f / tabs.size.toFloat())
+                    .width(segmentWidth)
                     .fillMaxHeight()
-                    .align(BiasAlignment(indicatorBias, 0f))
+                    .graphicsLayer {
+                        val liveProgress = if (pagerState != null && isUserDraggingPager) {
+                            (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                                .coerceIn(0f, lastIndex.toFloat())
+                        } else {
+                            pillProgress.value.coerceIn(-0.028f, lastIndex.toFloat() + 0.028f)
+                        }
+                        translationX = liveProgress * size.width
+                        val travelFrac = (abs(liveProgress - liveProgress.roundToInt()) * 2f).coerceIn(0f, 1f)
+                        scaleX = 1f + (0.045f * travelFrac)
+                        scaleY = 1f - (0.015f * travelFrac)
+                    }
                     .clip(CircleShape)
                     .background(colors.buttonContainer)
             )
 
             Row(modifier = Modifier.fillMaxSize()) {
                 tabs.forEachIndexed { index, (label, iconRole) ->
-                    val isSelected = selectedIndex == index
+                    val isSelected = effectiveSelectedIndex == index
                     val contentColor by animateColorAsState(
                         targetValue = if (isSelected) colors.textPrimary else colors.textSecondary,
                         animationSpec = AppMotion.DefaultColorSpec,
@@ -1049,7 +1361,13 @@ fun SlidingCapsuleTabBar(
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
-                                onClick = { onSelectTab(index) }
+                                role = Role.Tab,
+                                onClick = {
+                                    if (effectiveSelectedIndex != index) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    onSelectTab(index)
+                                }
                             )
                             .testTag("${testTagPrefix}_${label.lowercase()}"),
                         contentAlignment = Alignment.Center
@@ -1079,4 +1397,5 @@ fun SlidingCapsuleTabBar(
         }
     }
 }
+
 

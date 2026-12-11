@@ -1,7 +1,13 @@
 package com.example.ui.screens
 
 import android.widget.Toast
-import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -24,15 +30,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -1469,137 +1478,212 @@ internal fun StudioProfileHeader(
                 )
             }
 
-            Column(
+            val density = LocalDensity.current
+            val cleanParentName = parentStudioName?.trim().orEmpty()
+            val hasParentStudio = cleanParentName.isNotEmpty()
+            val hasSubStudios = subStudiosCount > 0
+            var stableParentName by remember { mutableStateOf(cleanParentName) }
+            if (cleanParentName.isNotEmpty()) {
+                stableParentName = cleanParentName
+            }
+            var stableSubStudiosCount by remember { mutableIntStateOf(subStudiosCount) }
+            if (subStudiosCount > 0) {
+                stableSubStudiosCount = subStudiosCount
+            }
+
+            val fixedInfoHeight = (76f * density.fontScale.coerceIn(1f, 1.35f)).dp
+            val arrowCircleBg = if (isLight) {
+                Color.Black.copy(alpha = 0.06f)
+            } else {
+                Color.White.copy(alpha = 0.08f)
+            }
+            val mutedLabelColor = palette.textMuted
+            val mutedHighlightColor = palette.textSecondary.copy(alpha = 0.88f)
+            val mutedArrowTint = palette.textSecondary.copy(alpha = 0.85f)
+
+            Box(
                 modifier = Modifier
                     .weight(1f)
-                    .animateContentSize(animationSpec = AppMotion.DefaultIntSizeSpec),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                    .height(fixedInfoHeight)
+                    .clipToBounds(),
+                contentAlignment = Alignment.CenterStart
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 48.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .combinedClickable(
-                            onClick = {},
-                            onLongClickLabel = "Copy studio name",
-                            onLongClick = {
-                                if (displayName.isNotBlank()) {
-                                    com.example.ui.components.copyProfileNameToClipboard(
-                                        context = context,
-                                        haptic = haptic,
-                                        label = "Studio Name",
-                                        rawName = displayName
-                                    )
-                                } else {
-                                    onNameLongClick()
-                                }
-                            }
-                        )
-                        .padding(horizontal = 4.dp, vertical = 4.dp)
-                        .testTag("studio_profile_name"),
-                    contentAlignment = Alignment.CenterStart
+                Column(
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = displayName,
-                        color = palette.textPrimary,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                val cleanParentName = parentStudioName?.trim().orEmpty()
-                if (cleanParentName.isNotEmpty()) {
-                    Row(
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.cardBg.copy(alpha = 0.72f))
-                            .border(1.dp, palette.border.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                            .clickable(onClick = onParentStudioClick)
-                            .defaultMinSize(minHeight = 48.dp)
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
-                            .testTag("studio_part_of_parent_row"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .combinedClickable(
+                                onClick = {},
+                                onLongClickLabel = "Copy studio name",
+                                onLongClick = {
+                                    if (displayName.isNotBlank()) {
+                                        com.example.ui.components.copyProfileNameToClipboard(
+                                            context = context,
+                                            haptic = haptic,
+                                            label = "Studio Name",
+                                            rawName = displayName
+                                        )
+                                    } else {
+                                        onNameLongClick()
+                                    }
+                                }
+                            )
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                            .testTag("studio_profile_name"),
+                        contentAlignment = Alignment.CenterStart
                     ) {
                         Text(
-                            text = buildAnnotatedString {
-                                withStyle(
-                                    SpanStyle(
-                                        color = palette.textSecondary,
-                                        fontWeight = FontWeight.Normal
-                                    )
-                                ) {
-                                    append("Part of ")
-                                }
-                                withStyle(
-                                    SpanStyle(
-                                        color = palette.textPrimary,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                ) {
-                                    append(cleanParentName)
-                                }
-                            },
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Icon(
-                            imageVector = appIcon(AppIconRole.CHEVRON_FORWARD),
-                            contentDescription = "Open parent studio $cleanParentName",
-                            tint = palette.textSecondary,
-                            modifier = Modifier.size(16.dp)
+                            text = displayName,
+                            color = palette.textPrimary,
+                            fontSize = 20.sp,
+                            lineHeight = 23.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = if (hasParentStudio && hasSubStudios) 1 else 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                }
 
-                if (subStudiosCount > 0) {
-                    val accent = LocalAccentColor.current
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.cardBg.copy(alpha = 0.72f))
-                            .border(1.dp, palette.border.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                            .clickable(onClick = onSubStudiosClick)
-                            .defaultMinSize(minHeight = 48.dp)
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
-                            .testTag("studio_sub_studios_row"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    AnimatedVisibility(
+                        visible = hasParentStudio,
+                        enter = fadeIn(
+                            animationSpec = tween(durationMillis = 280, easing = AppMotion.SmoothEaseOut)
+                        ) + slideInVertically(
+                            animationSpec = tween(durationMillis = 280, easing = AppMotion.SmoothEaseOut),
+                            initialOffsetY = { it / 3 }
+                        ) + expandVertically(
+                            animationSpec = tween(durationMillis = 280, easing = AppMotion.SmoothEaseOut),
+                            expandFrom = Alignment.Top
+                        ),
+                        exit = fadeOut(
+                            animationSpec = tween(durationMillis = 180, easing = AppMotion.SmoothEaseOut)
+                        ) + shrinkVertically(
+                            animationSpec = tween(durationMillis = 180, easing = AppMotion.SmoothEaseOut),
+                            shrinkTowards = Alignment.Top
+                        )
                     ) {
                         Row(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(role = Role.Button, onClick = onParentStudioClick)
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                                .testTag("studio_part_of_parent_row"),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "Sub Studios",
-                                color = palette.textPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "· $subStudiosCount",
-                                color = accent,
+                                text = buildAnnotatedString {
+                                    withStyle(
+                                        SpanStyle(
+                                            color = mutedLabelColor,
+                                            fontWeight = FontWeight.Normal
+                                        )
+                                    ) {
+                                        append("Part of ")
+                                    }
+                                    withStyle(
+                                        SpanStyle(
+                                            color = mutedHighlightColor,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    ) {
+                                        append(stableParentName)
+                                    }
+                                },
                                 fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1
+                                lineHeight = 16.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(arrowCircleBg),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = appIcon(AppIconRole.CHEVRON_FORWARD),
+                                    contentDescription = "Open parent studio $stableParentName",
+                                    tint = mutedArrowTint,
+                                    modifier = Modifier.size(10.dp)
+                                )
+                            }
                         }
-                        Icon(
-                            imageVector = appIcon(AppIconRole.CHEVRON_FORWARD),
-                            contentDescription = "Open Sub Studios",
-                            tint = palette.textSecondary,
-                            modifier = Modifier.size(16.dp)
+                    }
+
+                    AnimatedVisibility(
+                        visible = hasSubStudios,
+                        enter = fadeIn(
+                            animationSpec = tween(durationMillis = 280, easing = AppMotion.SmoothEaseOut)
+                        ) + slideInVertically(
+                            animationSpec = tween(durationMillis = 280, easing = AppMotion.SmoothEaseOut),
+                            initialOffsetY = { it / 3 }
+                        ) + expandVertically(
+                            animationSpec = tween(durationMillis = 280, easing = AppMotion.SmoothEaseOut),
+                            expandFrom = Alignment.Top
+                        ),
+                        exit = fadeOut(
+                            animationSpec = tween(durationMillis = 180, easing = AppMotion.SmoothEaseOut)
+                        ) + shrinkVertically(
+                            animationSpec = tween(durationMillis = 180, easing = AppMotion.SmoothEaseOut),
+                            shrinkTowards = Alignment.Top
                         )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(role = Role.Button, onClick = onSubStudiosClick)
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                                .testTag("studio_sub_studios_row"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = buildAnnotatedString {
+                                    withStyle(
+                                        SpanStyle(
+                                            color = mutedHighlightColor,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    ) {
+                                        append("Sub Studios")
+                                    }
+                                    withStyle(
+                                        SpanStyle(
+                                            color = mutedLabelColor,
+                                            fontWeight = FontWeight.Normal
+                                        )
+                                    ) {
+                                        append(" · $stableSubStudiosCount")
+                                    }
+                                },
+                                fontSize = 12.5.sp,
+                                lineHeight = 16.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(arrowCircleBg),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = appIcon(AppIconRole.CHEVRON_FORWARD),
+                                    contentDescription = "Open Sub Studios",
+                                    tint = mutedArrowTint,
+                                    modifier = Modifier.size(10.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
