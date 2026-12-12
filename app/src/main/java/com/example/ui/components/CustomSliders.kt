@@ -139,6 +139,7 @@ fun SmoothFluidSlider(
     onValueChange: (Float) -> Unit,
     valueRange: ClosedFloatingPointRange<Float>,
     modifier: Modifier = Modifier,
+    onValueChangeFinished: (() -> Unit)? = null,
     activeColor: Color = MaterialTheme.colorScheme.primary,
     inactiveTrackColor: Color = MaterialTheme.colorScheme.surfaceVariant,
     trackHeight: Dp = 10.dp,
@@ -149,6 +150,7 @@ fun SmoothFluidSlider(
 ) {
     val currentValue by rememberUpdatedState(value)
     val currentOnValueChange by rememberUpdatedState(onValueChange)
+    val currentOnValueChangeFinished by rememberUpdatedState(onValueChangeFinished)
     val currentValueRange by rememberUpdatedState(valueRange)
     val haptic = LocalHapticFeedback.current
     var isDragging by remember { mutableStateOf(false) }
@@ -219,6 +221,7 @@ fun SmoothFluidSlider(
                         }
 
                         var dragLocked = !thumbOnlyDrag
+                        var didMutate = !thumbOnlyDrag
                         try {
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -241,11 +244,15 @@ fun SmoothFluidSlider(
 
                                 if (dragLocked) {
                                     change.consume()
+                                    didMutate = true
                                     updateFromThumbCenter(change.position.x - grabOffset)
                                 }
                             }
                         } finally {
                             isDragging = false
+                            if (didMutate) {
+                                currentOnValueChangeFinished?.invoke()
+                            }
                         }
                     }
                 },

@@ -1335,8 +1335,12 @@ object StashDbApiService {
         getCachedSearchValue(performerSearchCache, cacheKey)?.let { cached ->
             return Result.success(cached)
         }
-        val vars = JSONObject().apply { put("term", clean) }
-        return executeGraphQL(SEARCH_PERFORMERS_QUERY, vars, apiKey, isJavStash).map { dataObj ->
+        inFlightPerformerSearchTasks[cacheKey]?.takeIf { !it.isCancelled }?.let { existing ->
+            return existing.await()
+        }
+        val task = sharedMetadataLookupScope.async {
+            val vars = JSONObject().apply { put("term", clean) }
+            executeGraphQL(SEARCH_PERFORMERS_QUERY, vars, apiKey, isJavStash).map { dataObj ->
             val performersArray = dataObj.optJSONObject("searchPerformers")?.optJSONArray("performers") ?: JSONArray()
             val results = mutableListOf<StashPerformer>()
             for (i in 0 until performersArray.length()) {
@@ -1388,10 +1392,20 @@ object StashDbApiService {
                     )
                 )
             }
-            val deduped = results.distinctBy { it.id }
-            putCachedSearchValue(performerSearchCache, cacheKey, deduped)
-            deduped
+                val deduped = results.distinctBy { it.id }
+                putCachedSearchValue(performerSearchCache, cacheKey, deduped)
+                deduped
+            }
         }
+        val prev = inFlightPerformerSearchTasks.putIfAbsent(cacheKey, task)
+        if (prev != null) {
+            task.cancel()
+            return prev.await()
+        }
+        task.invokeOnCompletion {
+            inFlightPerformerSearchTasks.remove(cacheKey, task)
+        }
+        return task.await()
     }
 
     internal fun buildPerformerMatchTargets(
@@ -1810,21 +1824,35 @@ object StashDbApiService {
         getCachedSearchValue(studioSearchCache, cacheKey)?.let { cached ->
             return Result.success(cached)
         }
-        val vars = JSONObject().apply { put("term", clean) }
-        return executeGraphQL(SEARCH_STUDIOS_QUERY, vars, apiKey, isJavStash).map { dataObj ->
-            val studiosArray = dataObj.optJSONArray("searchStudio") ?: JSONArray()
-            val results = mutableListOf<StashStudio>()
-
-            for (i in 0 until studiosArray.length()) {
-                val item = studiosArray.optJSONObject(i) ?: continue
-                val parsed = parseStudioJsonObject(item, isJavStash = isJavStash) ?: continue
-                results.add(parsed)
-                putCachedSearchValue(studioDetailCache, studioDetailCacheKey(parsed.id, isJavStash), parsed)
-            }
-            val deduped = results.distinctBy { it.id }
-            putCachedSearchValue(studioSearchCache, cacheKey, deduped)
-            deduped
+        inFlightStudioSearchTasks[cacheKey]?.takeIf { !it.isCancelled }?.let { existing ->
+            return existing.await()
         }
+        val task = sharedMetadataLookupScope.async {
+            val vars = JSONObject().apply { put("term", clean) }
+            executeGraphQL(SEARCH_STUDIOS_QUERY, vars, apiKey, isJavStash).map { dataObj ->
+                val studiosArray = dataObj.optJSONArray("searchStudio") ?: JSONArray()
+                val results = mutableListOf<StashStudio>()
+
+                for (i in 0 until studiosArray.length()) {
+                    val item = studiosArray.optJSONObject(i) ?: continue
+                    val parsed = parseStudioJsonObject(item, isJavStash = isJavStash) ?: continue
+                    results.add(parsed)
+                    putCachedSearchValue(studioDetailCache, studioDetailCacheKey(parsed.id, isJavStash), parsed)
+                }
+                val deduped = results.distinctBy { it.id }
+                putCachedSearchValue(studioSearchCache, cacheKey, deduped)
+                deduped
+            }
+        }
+        val prev = inFlightStudioSearchTasks.putIfAbsent(cacheKey, task)
+        if (prev != null) {
+            task.cancel()
+            return prev.await()
+        }
+        task.invokeOnCompletion {
+            inFlightStudioSearchTasks.remove(cacheKey, task)
+        }
+        return task.await()
     }
 
     suspend fun findStudio(
@@ -1838,12 +1866,29 @@ object StashDbApiService {
         if (!forceRefresh) {
             getCachedStudioDetail(cleanId, isJavStash)?.let { return it }
         }
-        val vars = JSONObject().apply { put("id", cleanId) }
-        val result = executeGraphQL(FIND_STUDIO_QUERY, vars, apiKey, isJavStash)
-        val studioObj = result.getOrNull()?.optJSONObject("findStudio") ?: return null
-        val parsed = parseStudioJsonObject(studioObj, isJavStash = isJavStash, fallbackId = cleanId) ?: return null
-        putCachedSearchValue(studioDetailCache, studioDetailCacheKey(parsed.id, isJavStash), parsed)
-        return parsed
+        val cacheKey = studioDetailCacheKey(cleanId, isJavStash)
+        if (!forceRefresh) {
+            inFlightFindStudioTasks[cacheKey]?.takeIf { !it.isCancelled }?.let { existing ->
+                return existing.await()
+            }
+        }
+        val task = sharedMetadataLookupScope.async {
+            val vars = JSONObject().apply { put("id", cleanId) }
+            val result = executeGraphQL(FIND_STUDIO_QUERY, vars, apiKey, isJavStash)
+            val studioObj = result.getOrNull()?.optJSONObject("findStudio") ?: return@async null
+            val parsed = parseStudioJsonObject(studioObj, isJavStash = isJavStash, fallbackId = cleanId) ?: return@async null
+            putCachedSearchValue(studioDetailCache, cacheKey, parsed)
+            parsed
+        }
+        val prev = if (!forceRefresh) inFlightFindStudioTasks.putIfAbsent(cacheKey, task) else null
+        if (prev != null) {
+            task.cancel()
+            return prev.await()
+        }
+        task.invokeOnCompletion {
+            inFlightFindStudioTasks.remove(cacheKey, task)
+        }
+        return task.await()
     }
 
     suspend fun resolveStudioHierarchy(
@@ -2977,12 +3022,13 @@ object StashDbApiService {
         sortMode: StashSceneSortMode = StashSceneSortMode.RELEASE_DATE,
         isJavStash: Boolean = false,
         lightweight: Boolean = false,
-        bypassCache: Boolean = false
+        bypassCache: Boolean = false,
+        excludedStudioIds: Set<String> = emptySet()
     ): Result<StashSceneQueryResult> {
         val providerLabel = if (isJavStash) "JAVStash.org" else "StashDB"
         if (apiKey.isBlank()) return Result.failure(IllegalArgumentException("$providerLabel API Key is required"))
 
-        val useCache = page == 1 && sortMode == StashSceneSortMode.RELEASE_DATE
+        val useCache = page == 1 && sortMode == StashSceneSortMode.RELEASE_DATE && excludedStudioIds.isEmpty()
         val cacheKey = "studio_sc:$isJavStash:$studioId:$perPage:$blockMalePerformers:$lightweight"
         if (useCache && !bypassCache) {
             getCachedSearchValue(studioScenesPreviewCache, cacheKey)?.let { cached ->
@@ -2991,12 +3037,17 @@ object StashDbApiService {
         }
 
         val hKey = hierarchyCacheKey(studioId, isJavStash)
-        val allStudioIds = if (providedChildIds != null) {
+        val rawStudioIds = if (providedChildIds != null) {
             (listOf(studioId) + providedChildIds).distinct().also {
                 putCachedStudioHierarchy(hKey, it)
             }
         } else {
             getCachedStudioHierarchy(hKey) ?: fetchStudioHierarchyIds(studioId, apiKey, isJavStash)
+        }
+        val allStudioIds = if (excludedStudioIds.isEmpty()) {
+            rawStudioIds
+        } else {
+            rawStudioIds.filter { it == studioId || it !in excludedStudioIds }
         }
 
         val inputObj = JSONObject().apply {
@@ -3034,7 +3085,8 @@ object StashDbApiService {
         providedChildIds: List<String>? = null,
         blockMalePerformers: Boolean = true,
         sortMode: StashSceneSortMode = StashSceneSortMode.RELEASE_DATE,
-        isJavStash: Boolean = false
+        isJavStash: Boolean = false,
+        excludedStudioIds: Set<String> = emptySet()
     ): Result<StashSceneQueryResult> {
         val cleanQuery = performerQuery.trim()
         if (cleanQuery.isEmpty()) {
@@ -3046,7 +3098,8 @@ object StashDbApiService {
                 providedChildIds = providedChildIds,
                 blockMalePerformers = blockMalePerformers,
                 sortMode = sortMode,
-                isJavStash = isJavStash
+                isJavStash = isJavStash,
+                excludedStudioIds = excludedStudioIds
             )
         }
         val providerLabel = if (isJavStash) "JAVStash.org" else "StashDB"
@@ -3059,12 +3112,17 @@ object StashDbApiService {
         }
 
         val hKey = hierarchyCacheKey(studioId, isJavStash)
-        val allStudioIds = if (providedChildIds != null) {
+        val rawStudioIds = if (providedChildIds != null) {
             (listOf(studioId) + providedChildIds).distinct().also {
                 putCachedStudioHierarchy(hKey, it)
             }
         } else {
             getCachedStudioHierarchy(hKey) ?: fetchStudioHierarchyIds(studioId, apiKey, isJavStash)
+        }
+        val allStudioIds = if (excludedStudioIds.isEmpty()) {
+            rawStudioIds
+        } else {
+            rawStudioIds.filter { it == studioId || it !in excludedStudioIds }
         }
 
         val inputObj = JSONObject().apply {
@@ -3788,6 +3846,10 @@ object StashDbApiService {
     }
 
     private val sharedMetadataLookupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val backgroundMetadataLookupSemaphore = kotlinx.coroutines.sync.Semaphore(3)
+    private val inFlightPerformerSearchTasks = ConcurrentHashMap<String, Deferred<Result<List<StashPerformer>>>>()
+    private val inFlightStudioSearchTasks = ConcurrentHashMap<String, Deferred<Result<List<StashStudio>>>>()
+    private val inFlightFindStudioTasks = ConcurrentHashMap<String, Deferred<StashStudio?>>()
     private val inFlightStudioLogoTasks = ConcurrentHashMap<String, Deferred<String?>>()
     private val inFlightPerformerAvatarTasks = ConcurrentHashMap<String, Deferred<String?>>()
     private val nonAlphaNumRegex = Regex("[^a-z0-9]")
@@ -3819,6 +3881,7 @@ object StashDbApiService {
             if (isJavStash) com.example.data.TestDefaults.JAVSTASH_KEY else com.example.data.TestDefaults.STASHDB_KEY
         }
         val task = sharedMetadataLookupScope.async {
+            backgroundMetadataLookupSemaphore.acquire()
             try {
                 val res = searchStudios(clean, effectiveKey, isJavStash = isJavStash)
                 if (res.isFailure) return@async null
@@ -3843,6 +3906,8 @@ object StashDbApiService {
                 throw e
             } catch (_: Throwable) {
                 null
+            } finally {
+                backgroundMetadataLookupSemaphore.release()
             }
         }
         val prev = inFlightStudioLogoTasks.putIfAbsent(cacheKey, task)
@@ -3878,6 +3943,7 @@ object StashDbApiService {
             if (isJavStash) com.example.data.TestDefaults.JAVSTASH_KEY else com.example.data.TestDefaults.STASHDB_KEY
         }
         val task = sharedMetadataLookupScope.async {
+            backgroundMetadataLookupSemaphore.acquire()
             try {
                 val res = searchPerformers(
                     query = normalized,
@@ -3907,6 +3973,8 @@ object StashDbApiService {
                 throw e
             } catch (_: Throwable) {
                 null
+            } finally {
+                backgroundMetadataLookupSemaphore.release()
             }
         }
         val prev = inFlightPerformerAvatarTasks.putIfAbsent(cacheKey, task)

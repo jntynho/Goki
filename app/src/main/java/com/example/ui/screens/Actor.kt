@@ -1,11 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -61,11 +55,11 @@ import com.example.ui.components.PrivacyScrim
 import com.example.ui.components.SettingsBottomSheetOptionRow
 import com.example.ui.components.SettingsDivider
 import com.example.ui.components.SettingsModalBottomSheet
-import com.example.ui.components.ShimmerBrush
 import com.example.ui.components.applyActorZoomAndPan
 import com.example.ui.components.AppSwitch
 import com.example.ui.components.isAppLightTheme
 import com.example.ui.components.rememberSettingsColors
+import com.example.ui.components.sharedShimmerBackground
 import com.example.ui.theme.LocalAccentColor
 import com.example.ui.theme.LocalBetaTestPrivacy
 import com.example.ui.theme.LocalVaultPalette
@@ -79,6 +73,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+
+private val ACTOR_STASH_UUID_REGEX = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 /**
  * Dedicated Actor scenes screen navigated from Home / Details.
@@ -127,34 +123,49 @@ fun ActorScreen(
         "${sourcePrefix}_${performer.id.trim()}_${cleanDisplayName.lowercase()}"
     }
     val scrollKey = remember(actorCacheKey) { "actor_screen_grid_$actorCacheKey" }
-    val initialCache = remember(actorCacheKey) { viewModel.getActorScreenCache(actorCacheKey) }
 
     var customEditedActorId by rememberSaveable(actorCacheKey) { mutableStateOf<String?>(null) }
 
-    val matchedActorEntity by remember(allActors, cleanDisplayName, performer.id, performer.name, customEditedActorId) {
+    val matchedActorEntity by remember(allActors, cleanDisplayName, performer.id, performer.name, isJavStash, customEditedActorId) {
         derivedStateOf {
             customEditedActorId?.let { id -> allActors.firstOrNull { it.id == id } }
                 ?: com.example.data.util.ActorPhotoFraming.findMatchingNonSexMexActor(
                     actors = allActors,
                     id = performer.id,
-                    name = cleanDisplayName.ifBlank { performer.name }
+                    name = cleanDisplayName.ifBlank { performer.name },
+                    isJavStash = isJavStash
                 )
         }
     }
     val isFavorited = matchedActorEntity != null
     val effectiveDisplayName = matchedActorEntity?.name?.trim()?.takeIf { it.isNotEmpty() } ?: cleanDisplayName
 
-    var studioSearchQuery by rememberSaveable(actorCacheKey) { mutableStateOf(initialCache?.studioQuery ?: "") }
+    var studioSearchQuery by rememberSaveable(actorCacheKey) { mutableStateOf("") }
     var debouncedStudioQuery by remember(actorCacheKey) { mutableStateOf(studioSearchQuery.trim()) }
     var isSearchExpanded by rememberSaveable(actorCacheKey) { mutableStateOf(studioSearchQuery.isNotEmpty()) }
-    var currentSort by rememberSaveable(actorCacheKey) {
-        mutableStateOf(initialCache?.sortMode ?: viewModel.getActorPreferredSortMode(actorCacheKey))
+    val effectiveCacheKey = remember(actorCacheKey, debouncedStudioQuery) {
+        if (debouncedStudioQuery.isBlank()) actorCacheKey else "${actorCacheKey}__q_${debouncedStudioQuery.lowercase()}"
     }
-    var showSortMenu by remember { mutableStateOf(false) }
-    var showEditDialog by remember { mutableStateOf(false) }
+    val initialCache = remember(effectiveCacheKey) { viewModel.getActorScreenCache(effectiveCacheKey) }
+
+    var currentSort by rememberSaveable(actorCacheKey) {
+        mutableStateOf(
+            viewModel.getActorScreenCache(actorCacheKey)?.sortMode
+                ?: viewModel.getActorPreferredSortMode(actorCacheKey)
+        )
+    }
+    var showSortMenu by remember(actorCacheKey) { mutableStateOf(false) }
+    var showEditDialog by remember(actorCacheKey) { mutableStateOf(false) }
+
+    LaunchedEffect(matchedActorEntity) {
+        if (matchedActorEntity == null) {
+            showEditDialog = false
+        }
+    }
 
     var resolvedPerformerId by remember(actorCacheKey) {
-        val cachedId = initialCache?.resolvedPerformerId.orEmpty()
+        val baseCachedId = viewModel.getActorScreenCache(actorCacheKey)?.resolvedPerformerId.orEmpty()
+        val cachedId = initialCache?.resolvedPerformerId.orEmpty().ifBlank { baseCachedId }
         if (cachedId.isNotBlank()) {
             mutableStateOf(cachedId)
         } else if (isPornhubMode) {
@@ -166,7 +177,7 @@ fun ActorScreen(
                 !rawId.startsWith("ph_profile:", ignoreCase = true) &&
                 !rawId.startsWith("http", ignoreCase = true) &&
                 !rawId.startsWith("actor_", ignoreCase = true) &&
-                (rawId.matches(Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")) || rawId.length >= 32)
+                (rawId.matches(ACTOR_STASH_UUID_REGEX) || rawId.length >= 32)
             mutableStateOf(if (isStashUuid) rawId else "")
         }
     }
@@ -191,7 +202,9 @@ fun ActorScreen(
             }
         )
     }
-    var isLoading by remember(actorCacheKey) { mutableStateOf(initialCache == null || scenes.isEmpty()) }
+    var isLoading by remember(actorCacheKey) {
+        mutableStateOf(initialCache == null || (!initialCache.hasLoadedSuccessfully && scenes.isEmpty()))
+    }
     var isLoadingMore by remember(actorCacheKey) { mutableStateOf(false) }
     var isFetchingPage by remember(actorCacheKey) { mutableStateOf(false) }
     var activeLoadJob by remember(actorCacheKey) { mutableStateOf<Job?>(null) }
@@ -201,6 +214,13 @@ fun ActorScreen(
     var errorMessage by remember(actorCacheKey) { mutableStateOf<String?>(null) }
     var resolvedAvatarUrl by remember(actorCacheKey) { mutableStateOf<String?>(null) }
     var isResolvingAvatar by remember(actorCacheKey) { mutableStateOf(false) }
+
+    DisposableEffect(actorCacheKey) {
+        onDispose {
+            activeLoadJob?.cancel()
+            activeLoadJob = null
+        }
+    }
 
     com.example.ui.components.SafeScreenBackHandler {
         com.example.ui.components.handleScreenBack(
@@ -225,18 +245,21 @@ fun ActorScreen(
     }
 
     var lastRequestedNextPage by remember(
-        actorCacheKey,
+        effectiveCacheKey,
         currentSort,
         debouncedStudioQuery,
+        settings.blockMalePerformers,
         effectiveHideCompilations,
         effectiveHideStashCompilations,
         effectiveHideVr,
-        effectiveHideUpcoming
+        effectiveHideUpcoming,
+        currentStudioFilterSignature
     ) {
-        mutableIntStateOf(initialCache?.currentPage ?: 1)
+        mutableIntStateOf(viewModel.getActorScreenCache(effectiveCacheKey)?.currentPage ?: 1)
     }
 
     suspend fun loadPage(startPage: Int, append: Boolean, requestToken: Int) {
+        var appendFailed = false
         if (isPornhubMode) {
             isFetchingPage = true
             if (append) {
@@ -287,30 +310,36 @@ fun ActorScreen(
                 }
 
                 viewModel.putActorScreenCache(
-                    actorCacheKey,
+                    effectiveCacheKey,
                     MainViewModel.ActorScreenCacheEntry(
                         resolvedPerformerId = pornhubProfileUrl.orEmpty(),
                         scenes = accumulated,
-                        rawScenes = accumulated,
+                        rawScenes = emptyList(),
                         currentPage = startPage,
                         canLoadMore = canLoadMore,
                         sortMode = currentSort,
                         studioQuery = debouncedStudioQuery,
                         blockMalePerformers = settings.blockMalePerformers,
                         hideCompilations = false,
+                        hideStashCompilations = effectiveHideStashCompilations,
                         hideVr = false,
                         hideUpcoming = effectiveHideUpcoming,
-                        studioFilterSignature = currentStudioFilterSignature
+                        studioFilterSignature = currentStudioFilterSignature,
+                        isJavStash = false,
+                        isPornhubMode = true,
+                        hasLoadedSuccessfully = true
                     )
                 )
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                if (!append && requestToken == activeRequestToken) {
+                if (append) {
+                    appendFailed = true
+                } else if (requestToken == activeRequestToken) {
                     errorMessage = e.message ?: "Failed to load Pornhub scenes"
                 }
             } finally {
                 if (requestToken == activeRequestToken) {
-                    if (lastRequestedNextPage > currentPage) {
+                    if (!appendFailed && lastRequestedNextPage > currentPage) {
                         lastRequestedNextPage = currentPage
                     }
                     isLoading = false
@@ -373,7 +402,7 @@ fun ActorScreen(
                     effectiveHideUpcoming ||
                     hasStudioFilter
                 ) 1 else 0
-                val localStudioQuery = studioSearchQuery.trim().lowercase()
+                val localStudioQuery = studioSearchQuery.trim()
 
                 while (true) {
                     currentCoroutineContext().ensureActive()
@@ -429,30 +458,38 @@ fun ActorScreen(
                         lastRequestedNextPage = pageToFetch
                         canLoadMore = updatedCanLoadMore
 
+                        val storedRawScenes = if (accumulatedScenes.size == accumulatedRawScenes.size) {
+                            emptyList()
+                        } else {
+                            accumulatedRawScenes
+                        }
                         viewModel.putActorScreenCache(
-                            actorCacheKey,
+                            effectiveCacheKey,
                             MainViewModel.ActorScreenCacheEntry(
                                 resolvedPerformerId = targetId,
                                 scenes = accumulatedScenes,
-                                rawScenes = accumulatedRawScenes,
+                                rawScenes = storedRawScenes,
                                 currentPage = pageToFetch,
                                 canLoadMore = updatedCanLoadMore,
                                 sortMode = currentSort,
                                 studioQuery = debouncedStudioQuery,
                                 blockMalePerformers = settings.blockMalePerformers,
                                 hideCompilations = effectiveHideCompilations,
-                                hideStashCompilations = settings.hideStashCompilations,
+                                hideStashCompilations = effectiveHideStashCompilations,
                                 hideVr = effectiveHideVr,
                                 hideUpcoming = effectiveHideUpcoming,
-                                studioFilterSignature = currentStudioFilterSignature
+                                studioFilterSignature = currentStudioFilterSignature,
+                                isJavStash = isJavStash,
+                                isPornhubMode = false,
+                                hasLoadedSuccessfully = true
                             )
                         )
 
                         val visibleAccumulatedCount = accumulatedScenes.count { scene ->
                             val matchesStudio = localStudioQuery.isEmpty() ||
-                                scene.studioName?.lowercase()?.contains(localStudioQuery) == true ||
-                                scene.parentStudioName?.lowercase()?.contains(localStudioQuery) == true ||
-                                scene.title.lowercase().contains(localStudioQuery)
+                                scene.studioName?.contains(localStudioQuery, ignoreCase = true) == true ||
+                                scene.parentStudioName?.contains(localStudioQuery, ignoreCase = true) == true ||
+                                scene.title.contains(localStudioQuery, ignoreCase = true)
                             val matchesComp = !effectiveHideCompilations || !StashDbApiService.isCompilationScene(scene)
                             val matchesStashComp = !effectiveHideStashCompilations || !StashDbApiService.isStashDbCompilationTitleScene(scene)
                             val matchesVr = !effectiveHideVr || !StashDbApiService.isVrScene(scene)
@@ -478,7 +515,9 @@ fun ActorScreen(
                             break
                         }
                     } else {
-                        if (!append && extraPagesFetched == 0) {
+                        if (append) {
+                            appendFailed = true
+                        } else if (extraPagesFetched == 0) {
                             errorMessage = res.exceptionOrNull()?.message ?: "Failed to load scenes"
                             scenes = emptyList()
                             canLoadMore = false
@@ -495,12 +534,14 @@ fun ActorScreen(
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            if (!append && requestToken == activeRequestToken) {
+            if (append) {
+                appendFailed = true
+            } else if (requestToken == activeRequestToken) {
                 errorMessage = e.message ?: "Failed to load performer scenes"
             }
         } finally {
             if (requestToken == activeRequestToken) {
-                if (lastRequestedNextPage > currentPage) {
+                if (!appendFailed && lastRequestedNextPage > currentPage) {
                     lastRequestedNextPage = currentPage
                 }
                 isLoading = false
@@ -536,28 +577,45 @@ fun ActorScreen(
     val transitionSettledState = com.example.ui.components.LocalScreenTransitionSettledState.current
 
     LaunchedEffect(
-        actorCacheKey,
+        effectiveCacheKey,
         currentSort,
         debouncedStudioQuery,
         settings.blockMalePerformers,
         effectiveHideCompilations,
-        settings.hideStashCompilations,
+        effectiveHideStashCompilations,
         effectiveHideVr,
         effectiveHideUpcoming,
         currentStudioFilterSignature
     ) {
-        val latestCache = viewModel.getActorScreenCache(actorCacheKey)
+        val latestCache = viewModel.getActorScreenCache(effectiveCacheKey)
         val isCacheValid = latestCache != null &&
-            latestCache.scenes.isNotEmpty() &&
+            (latestCache.hasLoadedSuccessfully || latestCache.scenes.isNotEmpty()) &&
             latestCache.sortMode == currentSort &&
             latestCache.studioQuery == debouncedStudioQuery &&
             latestCache.blockMalePerformers == settings.blockMalePerformers &&
             latestCache.hideCompilations == effectiveHideCompilations &&
-            latestCache.hideStashCompilations == settings.hideStashCompilations &&
+            latestCache.hideStashCompilations == effectiveHideStashCompilations &&
             latestCache.hideVr == effectiveHideVr &&
             latestCache.hideUpcoming == effectiveHideUpcoming &&
             latestCache.studioFilterSignature == currentStudioFilterSignature
-        if (!isCacheValid) {
+        if (isCacheValid && latestCache != null) {
+            activeLoadJob?.cancel()
+            activeLoadJob = null
+            activeRequestToken++
+            isFetchingPage = false
+            isLoadingMore = false
+            isLoading = false
+            errorMessage = null
+            val baseRaw = latestCache.rawScenes.ifEmpty { latestCache.scenes }
+            rawScenes = baseRaw
+            scenes = latestCache.scenes
+            currentPage = latestCache.currentPage
+            lastRequestedNextPage = latestCache.currentPage
+            canLoadMore = latestCache.canLoadMore
+            if (resolvedPerformerId.isBlank() && latestCache.resolvedPerformerId.isNotBlank()) {
+                resolvedPerformerId = latestCache.resolvedPerformerId
+            }
+        } else {
             com.example.ui.components.awaitScreenTransitionSettled(transitionSettledState)
             triggerReload()
         }
@@ -577,20 +635,20 @@ fun ActorScreen(
         settings.blockedStudioNames,
         settings.blockedStudioIds
     ) {
-        val q = studioSearchQuery.trim().lowercase()
+        val q = studioSearchQuery.trim()
         val filtered = scenes.filter { scene ->
             if (isPornhubMode) {
                 q.isEmpty() ||
-                    scene.title.lowercase().contains(q) ||
-                    scene.studioName?.lowercase()?.contains(q) == true ||
-                    scene.allPerformers.any { it.name.lowercase().contains(q) }
+                    scene.title.contains(q, ignoreCase = true) ||
+                    scene.studioName?.contains(q, ignoreCase = true) == true ||
+                    scene.allPerformers.any { it.name.contains(q, ignoreCase = true) }
             } else {
                 val isAllowedStudio = !viewModel.isStudioBlocked(scene.studioId, scene.studioName, settings) &&
                     !viewModel.isStudioBlocked(scene.parentStudioId, scene.parentStudioName, settings)
                 val matchesStudio = q.isEmpty() ||
-                    scene.studioName?.lowercase()?.contains(q) == true ||
-                    scene.parentStudioName?.lowercase()?.contains(q) == true ||
-                    scene.title.lowercase().contains(q)
+                    scene.studioName?.contains(q, ignoreCase = true) == true ||
+                    scene.parentStudioName?.contains(q, ignoreCase = true) == true ||
+                    scene.title.contains(q, ignoreCase = true)
                 val matchesComp = !effectiveHideCompilations || !StashDbApiService.isCompilationScene(scene)
                 val matchesStashComp = !effectiveHideStashCompilations || !StashDbApiService.isStashDbCompilationTitleScene(scene)
                 val matchesVr = !effectiveHideVr || !StashDbApiService.isVrScene(scene)
@@ -600,7 +658,7 @@ fun ActorScreen(
         }
         if (isPornhubMode) {
             when (currentSort) {
-                StashSceneSortMode.TITLE -> filtered.sortedBy { it.title.lowercase() }
+                StashSceneSortMode.TITLE -> filtered.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title })
                 StashSceneSortMode.DURATION -> filtered.sortedByDescending { it.durationSeconds ?: 0 }
                 StashSceneSortMode.RELEASE_DATE_ASC -> com.example.data.util.SceneReleasePolicy.sortWithOldestFirst(filtered)
                 else -> filtered
@@ -621,13 +679,14 @@ fun ActorScreen(
     val gridState = com.example.ui.components.rememberRestorableLazyGridState(
         scrollKey = scrollKey,
         viewModel = viewModel,
-        itemCount = displayedScenes.size,
+        itemCount = displayedScenes.size + 1,
         isLoading = isLoading,
         isSearchActive = studioSearchQuery.isNotBlank(),
         resetKey = listOf(
             currentSort,
             settings.blockMalePerformers,
             effectiveHideCompilations,
+            effectiveHideStashCompilations,
             effectiveHideVr,
             effectiveHideUpcoming,
             currentStudioFilterSignature
@@ -637,6 +696,9 @@ fun ActorScreen(
     LaunchedEffect(gridState.isScrollInProgress) {
         if (gridState.isScrollInProgress) {
             focusManager.clearFocus()
+            if (!isFetchingPage && lastRequestedNextPage > currentPage) {
+                lastRequestedNextPage = currentPage
+            }
         }
     }
 
@@ -644,12 +706,15 @@ fun ActorScreen(
     // in coroutineScope so setting isLoadingMore/isFetchingPage never cancels the in-flight request.
     LaunchedEffect(
         gridState,
-        actorCacheKey,
+        effectiveCacheKey,
         currentSort,
         debouncedStudioQuery,
+        settings.blockMalePerformers,
         effectiveHideCompilations,
+        effectiveHideStashCompilations,
         effectiveHideVr,
-        effectiveHideUpcoming
+        effectiveHideUpcoming,
+        currentStudioFilterSignature
     ) {
         snapshotFlow {
             val visibleSceneItems = gridState.layoutInfo.visibleItemsInfo.filter { info ->
@@ -858,7 +923,7 @@ fun ActorScreen(
                         posY = effectivePosY,
                         zoom = effectiveZoom,
                         isFavorited = isFavorited,
-                        onAvatarClick = { showEditDialog = true },
+                        onAvatarClick = { if (matchedActorEntity != null) showEditDialog = true },
                         onHeartClick = onToggleFavoriteActor,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -938,7 +1003,7 @@ fun ActorScreen(
                                 posY = effectivePosY,
                                 zoom = effectiveZoom,
                                 isFavorited = isFavorited,
-                                onAvatarClick = { showEditDialog = true },
+                                onAvatarClick = { if (matchedActorEntity != null) showEditDialog = true },
                                 onHeartClick = onToggleFavoriteActor,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -1203,7 +1268,7 @@ internal fun ActorProfileHeader(
                 .size(72.dp)
                 .clip(CircleShape)
                 .background(palette.surface)
-                .clickable(onClick = onAvatarClick)
+                .clickable(enabled = isFavorited, onClick = onAvatarClick)
                 .testTag("actor_profile_avatar"),
             contentAlignment = Alignment.Center
         ) {
@@ -1217,7 +1282,8 @@ internal fun ActorProfileHeader(
                             posX = posX,
                             posY = posY,
                             zoom = zoom,
-                            sizePx = 256
+                            sizePx = 256,
+                            memoryKeySuffix = "256"
                         )
                     }
                     val painter = rememberAsyncImagePainter(model = actorDisplay.request)
@@ -1235,13 +1301,12 @@ internal fun ActorProfileHeader(
                     )
 
                     if (avatarReveal.alpha < 0.99f && !isPainterError) {
-                        val shimmerBrush = ShimmerBrush(targetValue = 900f)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer { alpha = (1f - avatarReveal.alpha).coerceIn(0f, 1f) }
                                 .background(palette.cardBg)
-                                .background(shimmerBrush)
+                                .sharedShimmerBackground()
                         )
                     }
 
@@ -1279,12 +1344,11 @@ internal fun ActorProfileHeader(
                         )
                     }
                 } else if (isResolvingAvatar) {
-                    val shimmerBrush = ShimmerBrush(targetValue = 900f)
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(palette.cardBg)
-                            .background(shimmerBrush)
+                            .sharedShimmerBackground()
                     )
                 } else {
                     Icon(
@@ -1392,25 +1456,6 @@ internal fun PaginationLoadingMoreBanner(
 ) {
     val palette = LocalVaultPalette.current
     val accent = LocalAccentColor.current
-    val infiniteTransition = rememberInfiniteTransition(label = "pagination_loading_pulse")
-    val pulseScale by infiniteTransition.animateFloat(
-        initialValue = 0.96f,
-        targetValue = 1.03f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 720, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pagination_pulse_scale"
-    )
-    val pulseAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.72f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 720, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pagination_pulse_alpha"
-    )
 
     Box(
         modifier = modifier
@@ -1419,11 +1464,6 @@ internal fun PaginationLoadingMoreBanner(
         contentAlignment = Alignment.Center
     ) {
         Surface(
-            modifier = Modifier.graphicsLayer {
-                scaleX = pulseScale
-                scaleY = pulseScale
-                alpha = pulseAlpha
-            },
             shape = RoundedCornerShape(50),
             color = palette.cardBg,
             border = BorderStroke(1.dp, accent.copy(alpha = 0.38f)),

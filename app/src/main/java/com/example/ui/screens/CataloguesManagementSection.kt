@@ -10,6 +10,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
@@ -18,6 +19,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.indication
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
@@ -40,6 +42,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -48,6 +51,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -56,6 +60,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -65,7 +70,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp as lerpDp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.lerp as lerpFloat
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
@@ -114,8 +121,12 @@ import com.example.ui.theme.LocalVaultPalette
 import com.example.ui.theme.icons.AppIconRole
 import com.example.ui.theme.icons.appIcon
 import com.example.ui.theme.privacyImageBlur
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -159,50 +170,53 @@ fun CataloguesManagementSection(
     val allStudios by viewModel.allStudios.collectAsStateWithLifecycle()
     val customPornhubCatalogues by viewModel.customPornhubCatalogues.collectAsStateWithLifecycle()
     val customXhamsterCatalogues by viewModel.customXhamsterCatalogues.collectAsStateWithLifecycle()
-    val homeStashScenes by viewModel.homeStashTrendingScenes.collectAsStateWithLifecycle()
-    val homeJavStashScenes by viewModel.homeJavStashTrendingScenes.collectAsStateWithLifecycle()
-    val homeSexMexScenes by viewModel.homeSexMexLatestScenes.collectAsStateWithLifecycle()
-    val savedActorCatalogs by viewModel.savedActorCatalogs.collectAsStateWithLifecycle()
-    val savedStudioCatalogs by viewModel.savedStudioCatalogs.collectAsStateWithLifecycle()
-    val customPornhubCatalogScenes by viewModel.customPornhubCatalogScenes.collectAsStateWithLifecycle()
-    val customXhamsterCatalogScenes by viewModel.customXhamsterCatalogScenes.collectAsStateWithLifecycle()
     val deletedCatalogIds by viewModel.deletedCatalogIds.collectAsStateWithLifecycle()
 
     // 1. Gather all available catalogues (excluding permanently deleted catalogues)
-    val availableCatalogs = remember(allActors, allStudios, customPornhubCatalogues, customXhamsterCatalogues, deletedCatalogIds, accent) {
-        val list = mutableListOf<ManageableCatalogItem>()
-
-        list.add(
-            ManageableCatalogItem(
-                id = "STASHDB_TRENDING",
-                title = "StashDB - Trending",
-                subtitle = "StashDB  |  Community",
-                badge = "Built-in",
-                defaultName = "StashDB"
-            )
+    val availableCatalogs = remember(allActors, allStudios, customPornhubCatalogues, customXhamsterCatalogues, deletedCatalogIds) {
+        val deletedSet = deletedCatalogIds.toHashSet()
+        val list = ArrayList<ManageableCatalogItem>(
+            3 + customPornhubCatalogues.size + customXhamsterCatalogues.size + allActors.size + allStudios.size
         )
 
-        list.add(
-            ManageableCatalogItem(
-                id = "JAVSTASH_TRENDING",
-                title = "JAVStash - Trending",
-                subtitle = "JAVStash.org  |  Community",
-                badge = "Built-in",
-                defaultName = "JAVStash"
+        if ("STASHDB_TRENDING" !in deletedSet) {
+            list.add(
+                ManageableCatalogItem(
+                    id = "STASHDB_TRENDING",
+                    title = "StashDB - Trending",
+                    subtitle = "StashDB  |  Community",
+                    badge = "Built-in",
+                    defaultName = "StashDB"
+                )
             )
-        )
+        }
 
-        list.add(
-            ManageableCatalogItem(
-                id = "SEXMEX_LATEST",
-                title = "SexMex - Latest",
-                subtitle = "SexMex  |  Studio",
-                badge = "Built-in",
-                defaultName = "SexMex"
+        if ("JAVSTASH_TRENDING" !in deletedSet) {
+            list.add(
+                ManageableCatalogItem(
+                    id = "JAVSTASH_TRENDING",
+                    title = "JAVStash - Trending",
+                    subtitle = "JAVStash.org  |  Community",
+                    badge = "Built-in",
+                    defaultName = "JAVStash"
+                )
             )
-        )
+        }
+
+        if ("SEXMEX_LATEST" !in deletedSet) {
+            list.add(
+                ManageableCatalogItem(
+                    id = "SEXMEX_LATEST",
+                    title = "SexMex - Latest",
+                    subtitle = "SexMex  |  Studio",
+                    badge = "Built-in",
+                    defaultName = "SexMex"
+                )
+            )
+        }
 
         for (phCat in customPornhubCatalogues) {
+            if (phCat.id in deletedSet) continue
             list.add(
                 ManageableCatalogItem(
                     id = phCat.id,
@@ -215,6 +229,7 @@ fun CataloguesManagementSection(
         }
 
         for (xhCat in customXhamsterCatalogues) {
+            if (xhCat.id in deletedSet) continue
             list.add(
                 ManageableCatalogItem(
                     id = xhCat.id,
@@ -227,6 +242,8 @@ fun CataloguesManagementSection(
         }
 
         for (actor in allActors) {
+            val catId = "ACTOR:${actor.name}"
+            if (catId in deletedSet) continue
             val isSexMexActor = com.example.network.SexMexScraper.isSexMexActorId(actor.stashDbId)
             val cleanActorTitle = if (isSexMexActor) {
                 com.example.network.SexMexScraper.stripSexMexCatalogSuffix(actor.name)
@@ -240,7 +257,7 @@ fun CataloguesManagementSection(
             }
             list.add(
                 ManageableCatalogItem(
-                    id = "ACTOR:${actor.name}",
+                    id = catId,
                     title = if (isSexMexActor) "$cleanActorTitle - SexMex" else "${actor.name} - Latest",
                     subtitle = sourceLabel,
                     badge = if (isSexMexActor) "SexMex" else "Actor",
@@ -250,10 +267,12 @@ fun CataloguesManagementSection(
         }
 
         for (studio in allStudios) {
+            val catId = "STUDIO:${studio.name}"
+            if (catId in deletedSet) continue
             val sourceLabel = if (studio.isJavStash) "JAVStash.org  |  Studio" else "StashDB  |  Studio"
             list.add(
                 ManageableCatalogItem(
-                    id = "STUDIO:${studio.name}",
+                    id = catId,
                     title = "${studio.name} - Latest",
                     subtitle = sourceLabel,
                     badge = "Studio",
@@ -262,29 +281,41 @@ fun CataloguesManagementSection(
             )
         }
 
-        list.filterNot { it.id in deletedCatalogIds }
+        list
     }
 
     val customCatalogNames = remember(currentSettings.customCatalogNamesJson) {
         parseCustomCatalogNames(currentSettings.customCatalogNamesJson)
     }
 
-    // 2. Sort by current saved order
+    // 2. Sort by current saved order in O(N log N) without O(N^2) indexOf scans
     val sortedInitialList = remember(availableCatalogs, currentSettings.catalogOrder) {
         if (currentSettings.catalogOrder.isEmpty()) {
             availableCatalogs
         } else {
-            val orderMap = currentSettings.catalogOrder.mapIndexed { index, id -> id to index }.toMap()
+            val orderMap = HashMap<String, Int>(currentSettings.catalogOrder.size)
+            currentSettings.catalogOrder.forEachIndexed { index, id ->
+                orderMap[id] = index
+            }
+            val indexById = HashMap<String, Int>(availableCatalogs.size)
+            availableCatalogs.forEachIndexed { index, item ->
+                indexById[item.id] = index
+            }
             availableCatalogs.sortedWith(
                 compareBy(
-                    { orderMap[it.id] ?: (1000 + availableCatalogs.indexOf(it)) },
-                    { availableCatalogs.indexOf(it) }
+                    { item -> orderMap[item.id] ?: (1000 + (indexById[item.id] ?: 0)) },
+                    { item -> indexById[item.id] ?: 0 }
                 )
             )
         }
     }
 
-    val catalogList = remember { mutableStateListOf<ManageableCatalogItem>() }
+    // Seed synchronously on Frame 0 so transition & scroll restoration do not wait for post-composition sync
+    val catalogList = remember {
+        mutableStateListOf<ManageableCatalogItem>().apply {
+            addAll(sortedInitialList)
+        }
+    }
     var draggedItemKey by remember { mutableStateOf<String?>(null) }
     var droppingItemKey by remember { mutableStateOf<String?>(null) }
     val dropSettleOffset = remember { Animatable(0f) }
@@ -304,20 +335,29 @@ fun CataloguesManagementSection(
         }
     }
 
-    // Sync catalogList with sortedInitialList without post-drop snap-back flicker
+    // Sync catalogList with sortedInitialList without post-drop snap-back flicker or needless list copies
     LaunchedEffect(sortedInitialList, draggedItemKey == null) {
         if (draggedItemKey != null) return@LaunchedEffect
+        fun listsMatchExactly(a: List<ManageableCatalogItem>, b: List<ManageableCatalogItem>): Boolean {
+            if (a.size != b.size) return false
+            for (i in a.indices) {
+                if (a[i] != b[i]) return false
+            }
+            return true
+        }
         val pendingOrder = pendingCommittedOrder
         if (pendingOrder != null) {
+            val incomingIdSet = sortedInitialList.mapTo(HashSet(sortedInitialList.size)) { it.id }
             val incomingIds = sortedInitialList.map { it.id }
-            val expectedIds = pendingOrder.filter { it in incomingIds.toSet() }
+            val expectedIds = pendingOrder.filter { it in incomingIdSet }
+            val currentIdSet = catalogList.mapTo(HashSet(catalogList.size)) { it.id }
             if (incomingIds == expectedIds) {
                 pendingCommittedOrder = null
-                if (catalogList.toList() != sortedInitialList) {
+                if (!listsMatchExactly(catalogList, sortedInitialList)) {
                     catalogList.clear()
                     catalogList.addAll(sortedInitialList)
                 }
-            } else if (incomingIds.toSet() != catalogList.map { it.id }.toSet()) {
+            } else if (incomingIdSet != currentIdSet) {
                 // Membership changed (added/deleted catalogue): apply incoming immediately
                 pendingCommittedOrder = null
                 catalogList.clear()
@@ -334,7 +374,7 @@ fun CataloguesManagementSection(
             }
             return@LaunchedEffect
         }
-        if (catalogList.toList() != sortedInitialList) {
+        if (!listsMatchExactly(catalogList, sortedInitialList)) {
             catalogList.clear()
             catalogList.addAll(sortedInitialList)
         }
@@ -355,48 +395,18 @@ fun CataloguesManagementSection(
     }
 
     val pendingLandscapeTarget by viewModel.pendingLandscapeLogoEditTarget.collectAsStateWithLifecycle()
-
-    // Studio Logo Position & Size displays ONLY followed Studios (allStudios)
-    val customizableStudios = remember(
-        allStudios,
-        homeStashScenes,
-        homeJavStashScenes,
-        homeSexMexScenes,
-        savedActorCatalogs,
-        savedStudioCatalogs,
-        customPornhubCatalogScenes,
-        customXhamsterCatalogScenes
-    ) {
-        buildFollowedCustomizableStudios(
-            followedStudios = allStudios,
-            savedStudioCatalogs = savedStudioCatalogs,
-            homeStashScenes = homeStashScenes,
-            homeJavStashScenes = homeJavStashScenes,
-            homeSexMexScenes = homeSexMexScenes,
-            savedActorCatalogs = savedActorCatalogs,
-            customPornhubCatalogScenes = customPornhubCatalogScenes,
-            customXhamsterCatalogScenes = customXhamsterCatalogScenes
-        )
-    }
-
     var selectedStudioForLogoDialog by remember { mutableStateOf<CustomizableCatalogStudio?>(null) }
     val landscapeSectionBringIntoView = remember { BringIntoViewRequester() }
-    val studioLogoListState = com.example.ui.components.rememberRestorableLazyListState(
-        scrollKey = "settings_studio_logos_list",
-        viewModel = viewModel,
-        itemCount = customizableStudios.size
-    )
-    val studioBatchSize = 6
-    var loadedStudioCount by remember {
-        mutableIntStateOf(minOf(studioBatchSize, customizableStudios.size.coerceAtLeast(studioBatchSize)))
-    }
+    var requestedScrollStudioKey by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(pendingLandscapeTarget) {
+    LaunchedEffect(pendingLandscapeTarget, allStudios) {
         val target = viewModel.consumePendingLandscapeLogoEditTarget() ?: return@LaunchedEffect
         val key = normalizeStudioConfigKey(target.studioName)
         if (key.isEmpty()) return@LaunchedEffect
 
+        val matchedStudio = allStudios.firstOrNull { normalizeStudioConfigKey(it.name) == key }
         val resolvedLogo = target.logoUrl
+            ?: matchedStudio?.let { (it.logoUrl ?: it.imageUrl)?.trim()?.takeIf { url -> url.isNotEmpty() } }
             ?: StashDbApiService.getCachedStudioLogo(target.studioName)
             ?: when (key) {
                 "sexmex" -> com.example.network.SexMexScraper.SEXMEX_LOGO_URL
@@ -409,57 +419,47 @@ fun CataloguesManagementSection(
         } else {
             null
         }
+        val isJav = target.isJavStash || (matchedStudio?.isJavStash == true)
         val builtItem = CustomizableCatalogStudio(
             key = key,
-            name = target.studioName,
+            name = matchedStudio?.name?.trim()?.takeIf { it.isNotEmpty() } ?: target.studioName,
             logoUrl = resolvedLogo,
-            previewCoverUrl = target.previewCoverUrl,
+            previewCoverUrl = target.previewCoverUrl ?: StashDbApiService.getCachedStudioLatestCover(target.studioName),
             fallbackDrawableRes = fallbackRes,
-            sourceLabel = if (target.isJavStash) "JAVStash Studio" else "Selected Card Studio",
-            isJavStash = target.isJavStash
+            sourceLabel = if (matchedStudio != null) {
+                if (isJav) "JAVStash.org  |  Followed Studio" else "StashDB  |  Followed Studio"
+            } else {
+                if (isJav) "JAVStash Studio" else "Selected Card Studio"
+            },
+            isJavStash = isJav,
+            previewAspectRatio = if (isJav) StashDbApiService.JAVSTASH_COVER_ASPECT_RATIO else (16f / 9f)
         )
-        val matchedIdx = customizableStudios.indexOfFirst { it.key == key }
-        val dialogItem = if (matchedIdx >= 0) {
-            val matched = customizableStudios[matchedIdx]
-            matched.copy(
-                logoUrl = builtItem.logoUrl ?: matched.logoUrl,
-                previewCoverUrl = builtItem.previewCoverUrl ?: matched.previewCoverUrl,
-                fallbackDrawableRes = matched.fallbackDrawableRes ?: builtItem.fallbackDrawableRes
-            )
-        } else {
-            builtItem
-        }
-        if (matchedIdx >= 0 && loadedStudioCount <= matchedIdx + 1) {
-            loadedStudioCount = maxOf(loadedStudioCount, matchedIdx + 2)
-        }
-        selectedStudioForLogoDialog = dialogItem
-        if (matchedIdx >= 0) {
+        selectedStudioForLogoDialog = builtItem
+        if (matchedStudio != null) {
+            requestedScrollStudioKey = key
             delay(160L)
-            try {
-                landscapeSectionBringIntoView.bringIntoView()
-                studioLogoListState.scrollToItem(matchedIdx)
-            } catch (_: Exception) {
-            }
+            runCatching { landscapeSectionBringIntoView.bringIntoView() }
         }
     }
 
     fun toggleCatalogVisibility(catalogId: String, shouldBeVisible: Boolean) {
-        val currentDisabled = currentSettingsUpdated.disabledCatalogIds.toMutableSet()
-        if (shouldBeVisible) {
-            currentDisabled.remove(catalogId)
-        } else {
-            currentDisabled.add(catalogId)
+        viewModel.updateSettings { current ->
+            val currentDisabled = current.disabledCatalogIds.toMutableSet()
+            if (shouldBeVisible) {
+                currentDisabled.remove(catalogId)
+            } else {
+                currentDisabled.add(catalogId)
+            }
+            val nextList = currentDisabled.toList()
+            if (nextList == current.disabledCatalogIds) current else current.copy(disabledCatalogIds = nextList)
         }
-        viewModel.updateSettings(
-            currentSettingsUpdated.copy(disabledCatalogIds = currentDisabled.toList())
-        )
     }
 
     fun commitNewOrder() {
         val newOrder = catalogList.map { it.id }
-        if (newOrder != currentSettingsUpdated.catalogOrder) {
-            pendingCommittedOrder = newOrder
-            viewModel.updateSettings(currentSettingsUpdated.copy(catalogOrder = newOrder))
+        pendingCommittedOrder = newOrder
+        viewModel.updateSettings { current ->
+            if (newOrder == current.catalogOrder) current else current.copy(catalogOrder = newOrder)
         }
     }
 
@@ -635,10 +635,22 @@ fun CataloguesManagementSection(
 
     // Separate right-to-left expandable Search state & Inline Rank Editor state
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     var isSearchExpanded by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var isSearchFocused by remember { mutableStateOf(false) }
     val searchFocusRequester = remember { FocusRequester() }
+    val searchExpandDurationMs = (com.example.ui.components.AppMotion.DefaultDurationMs * 0.68f)
+        .roundToInt()
+        .coerceIn(220, 360)
+    val searchExpandProgress by animateFloatAsState(
+        targetValue = if (isSearchExpanded) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = searchExpandDurationMs,
+            easing = com.example.ui.components.AppMotion.SmoothEaseOut
+        ),
+        label = "catalogues_search_expand_progress"
+    )
 
     var editingRankItemId by remember { mutableStateOf<String?>(null) }
     var rankDraftValue by remember { mutableStateOf(TextFieldValue("")) }
@@ -663,7 +675,8 @@ fun CataloguesManagementSection(
         searchQuery = ""
         isSearchExpanded = false
         isSearchFocused = false
-        focusManager.clearFocus()
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
     }
 
     fun cancelRankEdit() {
@@ -719,8 +732,17 @@ fun CataloguesManagementSection(
 
     LaunchedEffect(isSearchExpanded) {
         if (isSearchExpanded) {
-            delay(80L)
-            runCatching { searchFocusRequester.requestFocus() }
+            // Let the circle-to-field morph nearly settle before opening IME so keyboard insets never jitter mid-expansion
+            withTimeoutOrNull((searchExpandDurationMs + 80).toLong()) {
+                snapshotFlow { searchExpandProgress }.first { it >= 0.92f }
+            }
+            runCatching {
+                searchFocusRequester.requestFocus()
+                keyboardController?.show()
+            }
+        } else {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
         }
     }
 
@@ -778,65 +800,83 @@ fun CataloguesManagementSection(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Separate Search Pill anchored on the right; expands leftward to full Drag Card width
+                // Separate Search Pill anchored on the right; uses the Header Icon Circles tonal layer visually (standalone, never gated by Header Icon Circles setting)
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp),
                     contentAlignment = Alignment.CenterEnd
                 ) {
-                    val collapsedSearchSize = 48.dp
+                    val collapsedSearchSize = 40.dp
                     val expandedSearchWidth = maxWidth
-                    val searchPillWidth by animateDpAsState(
-                        targetValue = if (isSearchExpanded) expandedSearchWidth else collapsedSearchSize,
-                        animationSpec = spring(
-                            dampingRatio = 0.86f,
-                            stiffness = Spring.StiffnessMediumLow
-                        ),
-                        label = "catalogues_search_width"
+                    val searchPillWidth = lerpDp(
+                        collapsedSearchSize,
+                        expandedSearchWidth,
+                        searchExpandProgress
                     )
-                    val searchBorderColor by animateColorAsState(
-                        targetValue = when {
-                            isSearchExpanded && isSearchFocused -> accent.copy(alpha = 0.85f)
-                            isSearchExpanded -> settingsColors.divider
-                            else -> settingsColors.divider.copy(alpha = 0.6f)
-                        },
+                    val openSearchInteractionSource = remember { MutableInteractionSource() }
+                    val pillContainerColor = lerpColor(
+                        settingsColors.buttonContainer,
+                        settingsColors.cardContainer,
+                        searchExpandProgress
+                    )
+                    val targetExpandedBorderColor = when {
+                        isSearchExpanded && isSearchFocused -> accent.copy(alpha = 0.85f)
+                        isSearchExpanded -> settingsColors.divider.copy(alpha = 0.45f)
+                        else -> Color.Transparent
+                    }
+                    val animatedFocusBorderColor by animateColorAsState(
+                        targetValue = targetExpandedBorderColor,
                         animationSpec = com.example.ui.components.AppMotion.DefaultColorSpec,
                         label = "catalogues_search_border"
                     )
+                    val searchBorderColor = animatedFocusBorderColor.copy(
+                        alpha = animatedFocusBorderColor.alpha * searchExpandProgress
+                    )
+                    val collapsedIconPhase = (searchExpandProgress / 0.30f).coerceIn(0f, 1f)
+                    val collapsedIconAlpha = 1f - collapsedIconPhase
+                    val collapsedIconScale = lerpFloat(1f, 0.80f, collapsedIconPhase)
+                    val contentAlpha = ((searchExpandProgress - 0.22f) / 0.56f).coerceIn(0f, 1f)
+                    val contentOffsetX = with(density) { ((1f - searchExpandProgress) * 8.dp.toPx()) }
 
                     Box(
                         modifier = Modifier
                             .width(searchPillWidth)
                             .height(collapsedSearchSize)
                             .clip(CircleShape)
-                            .background(settingsColors.cardContainer)
-                            .border(width = 1.dp, color = searchBorderColor, shape = CircleShape)
+                            .clipToBounds()
+                            .background(pillContainerColor)
+                            .border(width = 1.2.dp, color = searchBorderColor, shape = CircleShape)
                             .then(
                                 if (!isSearchExpanded) {
-                                    Modifier.clickable(role = Role.Button) {
-                                        editingRankItemId?.let { commitRankEdit(it) }
-                                        isSearchExpanded = true
-                                    }
+                                    Modifier.indication(
+                                        interactionSource = openSearchInteractionSource,
+                                        indication = ripple(bounded = true)
+                                    )
                                 } else {
-                                    Modifier
+                                    Modifier.testTag("catalogues_search_bar_expanded")
                                 }
                             )
-                            .testTag(if (isSearchExpanded) "catalogues_search_bar_expanded" else "catalogues_search_open_button"),
-                        contentAlignment = Alignment.Center
                     ) {
-                        if (isSearchExpanded) {
+                        // Expanded input row stays at fixed full width and fades/slides cleanly inside the expanding capsule without text reflow
+                        if (isSearchExpanded || searchExpandProgress > 0.01f) {
                             Row(
                                 modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(start = 16.dp, end = 6.dp),
+                                    .align(Alignment.CenterEnd)
+                                    .requiredWidth(expandedSearchWidth)
+                                    .fillMaxHeight()
+                                    .padding(start = 14.dp, end = 4.dp)
+                                    .graphicsLayer {
+                                        alpha = contentAlpha
+                                        translationX = contentOffsetX
+                                    },
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
                                     imageVector = appIcon(AppIconRole.SEARCH),
                                     contentDescription = null,
                                     tint = if (isSearchFocused) accent else settingsColors.textSecondary,
-                                    modifier = Modifier.size(19.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Box(
@@ -848,6 +888,7 @@ fun CataloguesManagementSection(
                                             text = "Search catalogues...",
                                             color = settingsColors.textSecondary,
                                             fontSize = 14.sp,
+                                            lineHeight = 18.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -860,10 +901,12 @@ fun CataloguesManagementSection(
                                             }
                                             searchQuery = incoming
                                         },
+                                        enabled = isSearchExpanded,
                                         singleLine = true,
                                         textStyle = TextStyle(
                                             color = settingsColors.textPrimary,
-                                            fontSize = 14.5.sp,
+                                            fontSize = 14.sp,
+                                            lineHeight = 18.sp,
                                             fontWeight = FontWeight.Medium
                                         ),
                                         cursorBrush = SolidColor(accent),
@@ -884,16 +927,19 @@ fun CataloguesManagementSection(
                                     Box(
                                         contentAlignment = Alignment.Center,
                                         modifier = Modifier
-                                            .size(34.dp)
+                                            .size(30.dp)
                                             .clip(CircleShape)
-                                            .clickable(role = Role.Button) { searchQuery = "" }
+                                            .clickable(
+                                                enabled = isSearchExpanded,
+                                                role = Role.Button
+                                            ) { searchQuery = "" }
                                             .testTag("catalogues_search_clear_button")
                                     ) {
                                         Icon(
                                             imageVector = appIcon(AppIconRole.BACKSPACE),
                                             contentDescription = "Clear search text",
                                             tint = settingsColors.textSecondary,
-                                            modifier = Modifier.size(16.dp)
+                                            modifier = Modifier.size(15.dp)
                                         )
                                     }
                                 }
@@ -901,28 +947,65 @@ fun CataloguesManagementSection(
                                 Box(
                                     contentAlignment = Alignment.Center,
                                     modifier = Modifier
-                                        .size(36.dp)
+                                        .size(32.dp)
                                         .clip(CircleShape)
                                         .background(settingsColors.buttonContainer)
-                                        .clickable(role = Role.Button) { collapseSearch() }
+                                        .clickable(
+                                            enabled = isSearchExpanded,
+                                            role = Role.Button
+                                        ) { collapseSearch() }
                                         .testTag("catalogues_search_close_button")
                                 ) {
                                     Icon(
                                         imageVector = appIcon(AppIconRole.CANCEL_CLOSE),
                                         contentDescription = "Close search",
                                         tint = settingsColors.textPrimary,
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(15.dp)
                                     )
                                 }
                             }
-                        } else {
-                            Icon(
-                                imageVector = appIcon(AppIconRole.SEARCH),
-                                contentDescription = "Search catalogues",
-                                tint = settingsColors.textPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
                         }
+
+                        // Collapsed search icon stays pinned inside the right-hand circle and crossfades cleanly
+                        if (!isSearchExpanded || collapsedIconAlpha > 0.01f) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .size(collapsedSearchSize)
+                                    .graphicsLayer {
+                                        alpha = collapsedIconAlpha
+                                        scaleX = collapsedIconScale
+                                        scaleY = collapsedIconScale
+                                    }
+                            ) {
+                                Icon(
+                                    imageVector = appIcon(AppIconRole.SEARCH),
+                                    contentDescription = if (!isSearchExpanded) "Search catalogues" else null,
+                                    tint = settingsColors.textPrimary,
+                                    modifier = Modifier.size(SettingsTokens.TopBarButtonIconSize)
+                                )
+                            }
+                        }
+                    }
+
+                    // 48dp accessible hit target over the 40dp visual circle when collapsed
+                    if (!isSearchExpanded) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .size(48.dp)
+                                .clickable(
+                                    interactionSource = openSearchInteractionSource,
+                                    indication = null,
+                                    role = Role.Button,
+                                    onClickLabel = "Search catalogues"
+                                ) {
+                                    editingRankItemId?.let { commitRankEdit(it) }
+                                    isSearchExpanded = true
+                                }
+                                .testTag("catalogues_search_open_button")
+                        )
                     }
                 }
 
@@ -1025,7 +1108,11 @@ fun CataloguesManagementSection(
                                 }
                             }
                         } else {
-                            itemsIndexed(displayedCatalogRows, key = { _, entry -> entry.item.id }) { _, entry ->
+                            itemsIndexed(
+                                items = displayedCatalogRows,
+                                key = { _, entry -> entry.item.id },
+                                contentType = { _, _ -> "catalog_manage_item" }
+                            ) { _, entry ->
                                 val item = entry.item
                                 val rank = entry.fullIndex + 1
                                 val isBeingDragged = draggedItemKey == item.id
@@ -1036,7 +1123,7 @@ fun CataloguesManagementSection(
                                 val customName = customCatalogNames[item.id]
                                 val displayTitle = if (!customName.isNullOrBlank()) {
                                     customName
-                                } else if (currentSettings.hideHomeCatalogSortLabels) {
+                                } else if (currentSettingsUpdated.hideHomeCatalogSortLabels) {
                                     item.defaultName
                                 } else {
                                     item.title
@@ -1047,441 +1134,61 @@ fun CataloguesManagementSection(
                                     item.subtitle
                                 }
 
-                                // Bidirectional horizontal swipe-to-delete state (strictly disabled during vertical drag reorder, search filter, or inline rank edit)
-                                val swipeOffsetX = remember(item.id) { Animatable(0f) }
-                                var rowWidthPx by remember(item.id) { mutableFloatStateOf(0f) }
-                                var armedForDelete by remember(item.id) { mutableStateOf(false) }
-
-                                LaunchedEffect(isBeingDragged, isReorderGestureEnabled) {
-                                    if ((isBeingDragged || !isReorderGestureEnabled) && swipeOffsetX.value != 0f) {
-                                        armedForDelete = false
-                                        swipeOffsetX.snapTo(0f)
-                                    }
-                                }
-
-                                val minThresholdPx = with(density) { 88.dp.toPx() }
-                                val maxThresholdPx = with(density) { 132.dp.toPx() }
-                                val swipeThresholdPx = if (rowWidthPx > 0f) {
-                                    (rowWidthPx * 0.30f).coerceIn(minThresholdPx, maxThresholdPx)
-                                } else {
-                                    minThresholdPx
-                                }
-                                val maxSwipePx = if (rowWidthPx > 0f) {
-                                    (rowWidthPx * 0.44f).coerceAtLeast(swipeThresholdPx + 24f)
-                                } else {
-                                    maxThresholdPx + 32f
-                                }
-
-                                val currentSwipeX = swipeOffsetX.value
-                                val absSwipeX = abs(currentSwipeX)
-                                val revealProgress = (absSwipeX / swipeThresholdPx).coerceIn(0f, 1f)
-                                val isArmedNow = absSwipeX >= swipeThresholdPx
-                                val deleteIconScale by animateFloatAsState(
-                                    targetValue = when {
-                                        isArmedNow -> 1.14f
-                                        revealProgress > 0.15f -> 0.84f + (0.16f * revealProgress)
-                                        else -> 0.78f
-                                    },
-                                    animationSpec = com.example.ui.components.AppMotion.DefaultFloatSpec,
-                                    label = "catalog_swipe_delete_icon_scale"
-                                )
-
-                                val dragScale by animateFloatAsState(
-                                    targetValue = if (isBeingDragged) 1.015f else 1f,
-                                    animationSpec = spring(
-                                        dampingRatio = 0.82f,
-                                        stiffness = Spring.StiffnessMediumLow
-                                    ),
-                                    label = "catalog_drag_scale"
-                                )
-                                val dragShadowElevationPx = with(density) { if (isBeingDragged) 10.dp.toPx() else 0f }
-
-                                val rankBadgeBg by animateColorAsState(
-                                    targetValue = when {
-                                        isEditingThisRank -> accent.copy(alpha = 0.16f)
-                                        isBeingDragged -> accent
-                                        else -> settingsColors.buttonContainer
-                                    },
-                                    animationSpec = com.example.ui.components.AppMotion.DefaultColorSpec,
-                                    label = "catalog_rank_badge_bg"
-                                )
-                                val rankBadgeTextColor by animateColorAsState(
-                                    targetValue = when {
-                                        isEditingThisRank -> accent
-                                        isBeingDragged -> Color.White
-                                        isVisible -> settingsColors.textPrimary
-                                        else -> settingsColors.textSecondary
-                                    },
-                                    animationSpec = com.example.ui.components.AppMotion.DefaultColorSpec,
-                                    label = "catalog_rank_badge_text"
-                                )
-
-                                val placementModifier = if (isElevatedDrag) {
-                                    Modifier.zIndex(10f)
-                                } else {
-                                    Modifier
-                                        .zIndex(0f)
-                                        .animateItem(
-                                            fadeInSpec = null,
-                                            fadeOutSpec = null,
-                                            placementSpec = spring(
-                                                dampingRatio = 0.88f,
-                                                stiffness = Spring.StiffnessMediumLow
-                                            )
-                                        )
-                                }
-
-                                // IMPORTANT: graphicsLayer MUST come BEFORE background(opaqueCardRowBg, RectangleShape)
-                                // so the 100% opaque edge-to-edge rectangular background moves WITH the dragged item!
-                                Box(
-                                    modifier = placementModifier
-                                        .fillMaxWidth()
-                                        .onSizeChanged { rowWidthPx = it.width.toFloat() }
-                                        .graphicsLayer {
-                                            translationY = when {
-                                                isBeingDragged -> computeClampedTranslationY(item.id)
-                                                isSettlingDrop -> dropSettleOffset.value
-                                                else -> 0f
-                                            }
-                                            scaleX = dragScale
-                                            scaleY = dragScale
-                                            shadowElevation = dragShadowElevationPx
-                                            alpha = 1f
-                                            shape = RectangleShape
-                                            clip = !isBeingDragged
+                                CatalogManageRow(
+                                    item = item,
+                                    rank = rank,
+                                    displayTitle = displayTitle,
+                                    displaySubtitle = displaySubtitle,
+                                    isVisible = isVisible,
+                                    isBeingDragged = isBeingDragged,
+                                    isElevatedDrag = isElevatedDrag,
+                                    isSettlingDrop = isSettlingDrop,
+                                    isEditingThisRank = isEditingThisRank,
+                                    isSearchFiltering = isSearchFiltering,
+                                    isReorderGestureEnabled = isReorderGestureEnabled,
+                                    isReorderGestureEnabledState = isReorderGestureEnabledState,
+                                    isAnyDragActiveState = isAnyDragActiveState,
+                                    rankDraftValue = rankDraftValue,
+                                    onRankDraftValueChange = { rankDraftValue = it },
+                                    rankFocusRequester = rankFocusRequester,
+                                    onRankFocusChanged = { focused ->
+                                        if (focused) {
+                                            rankEditHadFocus = true
+                                        } else if (rankEditHadFocus && editingRankItemId == item.id) {
+                                            commitRankEdit(item.id)
                                         }
-                                        .background(color = opaqueCardRowBg, shape = RectangleShape)
-                                        .pointerInput(item.id) {
-                                            var allowHorizontalSwipe = true
-                                            detectHorizontalDragGestures(
-                                                onDragStart = { startOffset ->
-                                                    // Ignore drags starting on rank badge, right controls, during search, or during inline rank edit
-                                                    allowHorizontalSwipe = isReorderGestureEnabledState &&
-                                                        !isAnyDragActiveState &&
-                                                        startOffset.x >= rankZoneWidthPx &&
-                                                        startOffset.x < (size.width - switchAndHandleZoneWidthPx)
-                                                    armedForDelete = false
-                                                },
-                                                onHorizontalDrag = { change, dragAmount ->
-                                                    if (!allowHorizontalSwipe || !isReorderGestureEnabledState || isAnyDragActiveState) {
-                                                        return@detectHorizontalDragGestures
-                                                    }
-                                                    change.consume()
-                                                    val current = swipeOffsetX.value
-                                                    val resistance = if (abs(current) > swipeThresholdPx) 0.35f else 1f
-                                                    val target = (current + dragAmount * resistance)
-                                                        .coerceIn(-maxSwipePx, maxSwipePx)
-                                                    val crossedNow = abs(target) >= swipeThresholdPx
-                                                    if (crossedNow && !armedForDelete) {
-                                                        armedForDelete = true
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    } else if (!crossedNow && armedForDelete) {
-                                                        armedForDelete = false
-                                                    }
-                                                    swipeScope.launch {
-                                                        swipeOffsetX.snapTo(target)
-                                                    }
-                                                },
-                                                onDragEnd = {
-                                                    if (!allowHorizontalSwipe) return@detectHorizontalDragGestures
-                                                    val shouldConfirmDelete = isReorderGestureEnabledState &&
-                                                        !isAnyDragActiveState &&
-                                                        abs(swipeOffsetX.value) >= swipeThresholdPx
-                                                    armedForDelete = false
-                                                    swipeScope.launch {
-                                                        swipeOffsetX.animateTo(
-                                                            targetValue = 0f,
-                                                            animationSpec = com.example.ui.components.AppMotion.DefaultFloatSpec
-                                                        )
-                                                    }
-                                                    if (shouldConfirmDelete) {
-                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        pendingDeleteCatalogue = item
-                                                    }
-                                                },
-                                                onDragCancel = {
-                                                    armedForDelete = false
-                                                    swipeScope.launch {
-                                                        swipeOffsetX.animateTo(
-                                                            targetValue = 0f,
-                                                            animationSpec = com.example.ui.components.AppMotion.DefaultFloatSpec
-                                                        )
-                                                    }
-                                                }
-                                            )
-                                        }
-                                        .testTag("catalog_manage_row_${item.id}")
-                                ) {
-                                    // Predictive Swipe-to-Delete reveal backdrop (supports both Left & Right swipe)
-                                    if (absSwipeX > 0.5f && !isBeingDragged) {
-                                        val swipingRight = currentSwipeX > 0f
-                                        val dangerBgAlpha = (0.14f + 0.78f * revealProgress).coerceIn(0f, 0.94f)
-                                        val foregroundContentColor = if (revealProgress > 0.55f) {
-                                            Color.White
+                                    },
+                                    onStartRankEdit = { startRankEdit(item.id, rank) },
+                                    onCommitRankEdit = { commitRankEdit(item.id) },
+                                    onOpenRename = {
+                                        if (editingRankItemId != null) {
+                                            editingRankItemId?.let { commitRankEdit(it) }
                                         } else {
-                                            settingsColors.danger
+                                            renamingCatalogue = item
                                         }
-                                        Box(
-                                            modifier = Modifier
-                                                .matchParentSize()
-                                                .background(settingsColors.danger.copy(alpha = dangerBgAlpha))
-                                                .padding(horizontal = 20.dp),
-                                            contentAlignment = if (swipingRight) Alignment.CenterStart else Alignment.CenterEnd
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                modifier = Modifier.graphicsLayer {
-                                                    scaleX = deleteIconScale
-                                                    scaleY = deleteIconScale
-                                                    alpha = (revealProgress * 1.25f).coerceIn(0f, 1f)
-                                                }
-                                            ) {
-                                                if (!swipingRight) {
-                                                    Text(
-                                                        text = if (isArmedNow) "Release to Delete" else "Delete",
-                                                        color = foregroundContentColor,
-                                                        fontSize = 13.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                                Icon(
-                                                    imageVector = appIcon(AppIconRole.DELETE),
-                                                    contentDescription = "Delete $displayTitle",
-                                                    tint = foregroundContentColor,
-                                                    modifier = Modifier.size(20.dp)
-                                                )
-                                                if (swipingRight) {
-                                                    Text(
-                                                        text = if (isArmedNow) "Release to Delete" else "Delete",
-                                                        color = foregroundContentColor,
-                                                        fontSize = 13.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                            }
+                                    },
+                                    onToggleVisibility = { checked ->
+                                        editingRankItemId?.let { commitRankEdit(it) }
+                                        toggleCatalogVisibility(item.id, checked)
+                                    },
+                                    onRequestDelete = { pendingDeleteCatalogue = item },
+                                    dragTranslationProvider = {
+                                        when {
+                                            isBeingDragged -> computeClampedTranslationY(item.id)
+                                            isSettlingDrop -> dropSettleOffset.value
+                                            else -> 0f
                                         }
-                                    }
-
-                                    // Foreground Catalogue Row (slides smoothly on GPU during horizontal swipe)
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .graphicsLayer {
-                                                translationX = if (isBeingDragged) 0f else currentSwipeX
-                                            }
-                                            .background(opaqueCardRowBg)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = 8.dp, end = 14.dp, top = 7.dp, bottom = 7.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            // Left + Middle area: Isolated Rank Circle Editor (left) + Rename Trigger (middle)
-                                            Row(
-                                                modifier = Modifier.weight(1f),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                // Isolated 44.dp touch target around the exact 28.dp Rank Circle
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(44.dp)
-                                                        .clip(CircleShape)
-                                                        .clickable(
-                                                            enabled = !isAnyDragActiveState && absSwipeX < 2f,
-                                                            role = Role.Button
-                                                        ) {
-                                                            if (!isEditingThisRank) {
-                                                                startRankEdit(item.id, rank)
-                                                            }
-                                                        }
-                                                        .testTag("catalog_rank_trigger_${item.id}"),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .size(28.dp)
-                                                            .graphicsLayer {
-                                                                alpha = if (isVisible || isBeingDragged || isEditingThisRank) 1f else 0.62f
-                                                            }
-                                                            .clip(CircleShape)
-                                                            .background(rankBadgeBg)
-                                                            .then(
-                                                                if (isEditingThisRank) {
-                                                                    Modifier.border(1.5.dp, accent, CircleShape)
-                                                                } else {
-                                                                    Modifier
-                                                                }
-                                                            )
-                                                            .testTag("catalog_rank_badge_${item.id}"),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        if (isEditingThisRank) {
-                                                            LaunchedEffect(item.id) {
-                                                                delay(35L)
-                                                                runCatching { rankFocusRequester.requestFocus() }
-                                                            }
-                                                            BasicTextField(
-                                                                value = rankDraftValue,
-                                                                onValueChange = { incoming ->
-                                                                    val digitsOnly = incoming.text.filter { it.isDigit() }.take(3)
-                                                                    val clampedSelection = TextRange(
-                                                                        incoming.selection.start.coerceIn(0, digitsOnly.length),
-                                                                        incoming.selection.end.coerceIn(0, digitsOnly.length)
-                                                                    )
-                                                                    rankDraftValue = incoming.copy(
-                                                                        text = digitsOnly,
-                                                                        selection = clampedSelection
-                                                                    )
-                                                                },
-                                                                singleLine = true,
-                                                                textStyle = TextStyle(
-                                                                    color = settingsColors.textPrimary,
-                                                                    fontSize = if (rankDraftValue.text.length >= 3) 10.sp else 12.sp,
-                                                                    fontWeight = FontWeight.Bold,
-                                                                    textAlign = TextAlign.Center
-                                                                ),
-                                                                cursorBrush = SolidColor(accent),
-                                                                keyboardOptions = KeyboardOptions(
-                                                                    keyboardType = KeyboardType.Number,
-                                                                    imeAction = ImeAction.Done
-                                                                ),
-                                                                keyboardActions = KeyboardActions(
-                                                                    onDone = { commitRankEdit(item.id) }
-                                                                ),
-                                                                decorationBox = { innerTextField ->
-                                                                    Box(
-                                                                        modifier = Modifier.fillMaxSize(),
-                                                                        contentAlignment = Alignment.Center
-                                                                    ) {
-                                                                        innerTextField()
-                                                                    }
-                                                                },
-                                                                modifier = Modifier
-                                                                    .fillMaxSize()
-                                                                    .focusRequester(rankFocusRequester)
-                                                                    .onFocusChanged { focusState ->
-                                                                        if (focusState.isFocused) {
-                                                                            rankEditHadFocus = true
-                                                                        } else if (rankEditHadFocus && editingRankItemId == item.id) {
-                                                                            commitRankEdit(item.id)
-                                                                        }
-                                                                    }
-                                                                    .testTag("catalog_rank_input_${item.id}")
-                                                            )
-                                                        } else {
-                                                            AnimatedContent(
-                                                                targetState = rank,
-                                                                transitionSpec = {
-                                                                    val movingDown = targetState > initialState
-                                                                    val enter = slideInVertically(
-                                                                        animationSpec = com.example.ui.components.AppMotion.DefaultIntOffsetSpec
-                                                                    ) { h -> if (movingDown) h / 2 else -h / 2 } +
-                                                                        com.example.ui.components.AppMotion.DefaultFadeIn
-                                                                    val exit = slideOutVertically(
-                                                                        animationSpec = com.example.ui.components.AppMotion.DefaultIntOffsetSpec
-                                                                    ) { h -> if (movingDown) -h / 2 else h / 2 } +
-                                                                        com.example.ui.components.AppMotion.DefaultFadeOut
-                                                                    (enter togetherWith exit) using SizeTransform(clip = false)
-                                                                },
-                                                                label = "catalog_rank_number_transition"
-                                                            ) { displayedRank ->
-                                                                Text(
-                                                                    text = displayedRank.toString(),
-                                                                    color = rankBadgeTextColor,
-                                                                    fontSize = if (displayedRank >= 100) 10.5.sp else 12.5.sp,
-                                                                    fontWeight = FontWeight.Bold,
-                                                                    maxLines = 1
-                                                                )
-                                                            }
-                                                        }
-                                                    }
-                                                }
-
-                                                Spacer(modifier = Modifier.width(4.dp))
-
-                                                // Middle Column: Display Name + Source | Type -> opens Rename Catalogue sheet
-                                                Column(
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .clip(RoundedCornerShape(10.dp))
-                                                        .clickable(
-                                                            enabled = !isAnyDragActiveState && absSwipeX < 2f
-                                                        ) {
-                                                            if (editingRankItemId != null) {
-                                                                editingRankItemId?.let { commitRankEdit(it) }
-                                                            } else {
-                                                                renamingCatalogue = item
-                                                            }
-                                                        }
-                                                        .padding(start = 2.dp, end = 8.dp, top = 4.dp, bottom = 4.dp)
-                                                        .testTag("catalog_rename_trigger_${item.id}")
-                                                ) {
-                                                    Text(
-                                                        text = displayTitle,
-                                                        color = if (isVisible) palette.textPrimary else palette.textPrimary.copy(alpha = 0.72f),
-                                                        fontSize = 15.5.sp,
-                                                        fontWeight = FontWeight.Medium,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-
-                                                    Spacer(modifier = Modifier.height(2.dp))
-
-                                                    Text(
-                                                        text = displaySubtitle,
-                                                        color = palette.textSecondary,
-                                                        fontSize = 12.5.sp,
-                                                        lineHeight = 16.sp,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            }
-
-                                            // Right Controls: App Toggle Switch + 3-bar Drag Handle
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                AppSwitch(
-                                                    checked = isVisible,
-                                                    onCheckedChange = { checked ->
-                                                        editingRankItemId?.let { commitRankEdit(it) }
-                                                        toggleCatalogVisibility(item.id, checked)
-                                                    },
-                                                    modifier = Modifier.testTag("catalog_visibility_switch_${item.id}")
-                                                )
-
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(42.dp)
-                                                        .testTag("drag_handle_${item.id}"),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Icon(
-                                                        imageVector = appIcon(AppIconRole.DRAG_HANDLE),
-                                                        contentDescription = if (isSearchFiltering) {
-                                                            "Reordering paused while searching"
-                                                        } else {
-                                                            "Drag to reorder $displayTitle"
-                                                        },
-                                                        tint = when {
-                                                            isBeingDragged -> accent
-                                                            !isReorderGestureEnabled -> palette.textSecondary.copy(alpha = 0.28f)
-                                                            else -> palette.textSecondary.copy(alpha = 0.85f)
-                                                        },
-                                                        modifier = Modifier.size(22.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                                    },
+                                    rankZoneWidthPx = rankZoneWidthPx,
+                                    switchAndHandleZoneWidthPx = switchAndHandleZoneWidthPx,
+                                    accent = accent,
+                                    settingsColors = settingsColors,
+                                    palette = palette,
+                                    opaqueCardRowBg = opaqueCardRowBg,
+                                    swipeScope = swipeScope,
+                                    haptic = haptic,
+                                    density = density
+                                )
                             }
                         }
                     }
@@ -1594,8 +1301,9 @@ fun CataloguesManagementSection(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                val nextVal = !currentSettingsUpdated.logoOnLandscape
-                                viewModel.updateSettings(currentSettingsUpdated.copy(logoOnLandscape = nextVal))
+                                viewModel.updateSettings { current ->
+                                    current.copy(logoOnLandscape = !current.logoOnLandscape)
+                                }
                             }
                             .padding(horizontal = 20.dp, vertical = 15.dp)
                             .testTag("logo_on_landscape_row"),
@@ -1623,292 +1331,33 @@ fun CataloguesManagementSection(
                         }
 
                         AppSwitch(
-                            checked = currentSettings.logoOnLandscape,
+                            checked = currentSettingsUpdated.logoOnLandscape,
                             onCheckedChange = { checked ->
-                                viewModel.updateSettings(currentSettingsUpdated.copy(logoOnLandscape = checked))
+                                viewModel.updateSettings { current ->
+                                    if (current.logoOnLandscape == checked) current else current.copy(logoOnLandscape = checked)
+                                }
                             },
                             modifier = Modifier.testTag("logo_on_landscape_switch")
                         )
                     }
 
                     SettingsExpandableVisibility(
-                        visible = currentSettings.logoOnLandscape,
+                        visible = currentSettingsUpdated.logoOnLandscape,
                         label = "catalogues_logo_on_landscape_list"
                     ) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            SettingsDivider()
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        val nextVal = !currentSettingsUpdated.javstashLogoOnLandscape
-                                        viewModel.updateSettings(currentSettingsUpdated.copy(javstashLogoOnLandscape = nextVal))
-                                    }
-                                    .padding(horizontal = 20.dp, vertical = 14.dp)
-                                    .testTag("javstash_logo_on_landscape_row"),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(end = 16.dp)
-                                ) {
-                                    Text(
-                                        text = "JAVStash Logo on Landscape",
-                                        color = palette.textPrimary,
-                                        fontSize = 15.5.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    Spacer(modifier = Modifier.height(3.dp))
-                                    Text(
-                                        text = "Display studio logos on all JAVStash landscape cards (Off by default)",
-                                        color = palette.textSecondary,
-                                        fontSize = 12.8.sp,
-                                        lineHeight = 17.sp
-                                    )
-                                }
-
-                                AppSwitch(
-                                    checked = currentSettings.javstashLogoOnLandscape,
-                                    onCheckedChange = { checked ->
-                                        viewModel.updateSettings(currentSettingsUpdated.copy(javstashLogoOnLandscape = checked))
-                                    },
-                                    modifier = Modifier.testTag("javstash_logo_on_landscape_switch")
-                                )
-                            }
-
-                        if (customizableStudios.isEmpty()) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("studio_logo_empty_followed_state")
-                            ) {
-                                SettingsDivider()
-                                Text(
-                                    text = "No followed studios yet — follow a studio to customize its landscape logo.",
-                                    color = palette.textSecondary,
-                                    fontSize = 13.sp,
-                                    lineHeight = 18.sp,
-                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)
-                                )
-                            }
-                        } else {
-                        var isLoadingMoreStudios by remember { mutableStateOf(false) }
-
-                        LaunchedEffect(customizableStudios.size) {
-                            if (loadedStudioCount < studioBatchSize && customizableStudios.isNotEmpty()) {
-                                loadedStudioCount = minOf(studioBatchSize, customizableStudios.size)
-                            }
-                        }
-
-                        val displayedStudios = remember(customizableStudios, loadedStudioCount) {
-                            customizableStudios.take(loadedStudioCount.coerceAtMost(customizableStudios.size))
-                        }
-                        val hasMoreStudios = displayedStudios.size < customizableStudios.size
-                        val totalStudiosState by rememberUpdatedState(customizableStudios.size)
-                        val displayedCountState by rememberUpdatedState(displayedStudios.size)
-
-                        LaunchedEffect(studioLogoListState) {
-                            snapshotFlow {
-                                val layoutInfo = studioLogoListState.layoutInfo
-                                val lastVisibleIdx = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-                                Triple(lastVisibleIdx, displayedCountState, totalStudiosState)
-                            }.collect { (lastVisibleIdx, currentDisplayed, totalCount) ->
-                                if (currentDisplayed < totalCount &&
-                                    lastVisibleIdx >= (currentDisplayed - 2).coerceAtLeast(0) &&
-                                    !isLoadingMoreStudios
-                                ) {
-                                    isLoadingMoreStudios = true
-                                    delay(160L)
-                                    loadedStudioCount = (loadedStudioCount + studioBatchSize).coerceAtMost(totalCount)
-                                    isLoadingMoreStudios = false
-                                }
-                            }
-                        }
-
-                        fun toggleStudioLogoEnabled(studioKey: String, enabled: Boolean) {
-                            val updatedMap = parseStudioLogoConfigs(currentSettingsUpdated.studioLogoConfigsJson).toMutableMap()
-                            val existing = updatedMap[studioKey] ?: defaultStudioLogoConfigFor(studioKey)
-                            val nextConfig = existing.copy(enabled = enabled)
-                            if (nextConfig.isDefaultFor(studioKey)) {
-                                updatedMap.remove(studioKey)
-                            } else {
-                                updatedMap[studioKey] = nextConfig
-                            }
-                            viewModel.updateSettings(
-                                currentSettingsUpdated.copy(
-                                    studioLogoConfigsJson = serializeStudioLogoConfigs(updatedMap)
-                                )
-                            )
-                        }
-
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            SettingsDivider()
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Studio Logo Position & Size (${displayedStudios.size}/${customizableStudios.size})",
-                                    color = palette.textMuted,
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-
-                                if (studioLogoConfigs.isNotEmpty()) {
-                                    Text(
-                                        text = "Reset All",
-                                        color = accent,
-                                        fontSize = 12.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable {
-                                                viewModel.updateSettings(
-                                                    currentSettingsUpdated.copy(studioLogoConfigsJson = "{}")
-                                                )
-                                            }
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                                            .testTag("reset_all_studio_logos_button")
-                                    )
-                                }
-                            }
-
-                            LazyColumn(
-                                state = studioLogoListState,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = maxCardHeight)
-                                    .testTag("studio_logo_lazy_list"),
-                                contentPadding = PaddingValues(vertical = 0.dp)
-                            ) {
-                                itemsIndexed(
-                                    items = displayedStudios,
-                                    key = { _, studioItem -> studioItem.key }
-                                ) { idx, studioItem ->
-                                    val cfg = studioLogoConfigs[studioItem.key] ?: defaultStudioLogoConfigFor(studioItem.key)
-                                    val isLogoEnabled = cfg.enabled
-                                    val pct = (cfg.scale * 100f).roundToInt().coerceAtLeast(1)
-                                    val shadowPct = (cfg.shadowIntensity * 100f).roundToInt()
-                                    val xPct = (cfg.xPos * 100f).roundToInt()
-                                    val yPct = (cfg.yPos * 100f).roundToInt()
-                                    val isCustomized = studioLogoConfigs.containsKey(studioItem.key)
-
-                                    Column(modifier = Modifier.fillMaxWidth()) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable {
-                                                    selectedStudioForLogoDialog = studioItem
-                                                }
-                                                .padding(start = 20.dp, end = 14.dp, top = 11.dp, bottom = 11.dp)
-                                                .testTag("customize_studio_logo_${studioItem.key}"),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Column(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .padding(end = 10.dp)
-                                            ) {
-                                                Text(
-                                                    text = studioItem.name,
-                                                    color = if (isLogoEnabled) palette.textPrimary else palette.textPrimary.copy(alpha = 0.62f),
-                                                    fontSize = 15.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Spacer(modifier = Modifier.height(2.dp))
-                                                Text(
-                                                    text = if (isLogoEnabled) {
-                                                        "${cfg.corner.label} ($xPct%, $yPct%)  •  Size $pct%  •  Shadow $shadowPct%"
-                                                    } else {
-                                                        "Disabled  •  ${cfg.corner.label} ($xPct%, $yPct%)  •  Size $pct%"
-                                                    },
-                                                    color = when {
-                                                        !isLogoEnabled -> palette.textMuted
-                                                        isCustomized -> accent
-                                                        else -> palette.textSecondary
-                                                    },
-                                                    fontSize = 12.2.sp,
-                                                    fontWeight = if (isCustomized && isLogoEnabled) FontWeight.SemiBold else FontWeight.Normal,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                StudioSmallLogoPreview(
-                                                    studioItem = studioItem,
-                                                    stashDbApiKey = if (studioItem.isJavStash) {
-                                                        currentSettings.javstashApiKey.ifBlank { com.example.data.TestDefaults.JAVSTASH_KEY }
-                                                    } else {
-                                                        currentSettings.stashDbApiKey
-                                                    },
-                                                    isEnabled = isLogoEnabled
-                                                )
-
-                                                AppSwitch(
-                                                    checked = isLogoEnabled,
-                                                    onCheckedChange = { checked ->
-                                                        toggleStudioLogoEnabled(studioItem.key, checked)
-                                                    },
-                                                    modifier = Modifier.testTag("studio_logo_switch_${studioItem.key}")
-                                                )
-
-                                                SettingsNavigationChevron()
-                                            }
-                                        }
-
-                                        if (idx < displayedStudios.lastIndex || hasMoreStudios) {
-                                            SettingsDivider()
-                                        }
-                                    }
-                                }
-
-                                if (hasMoreStudios || isLoadingMoreStudios) {
-                                    item(key = "studio_logo_lazy_loader_footer") {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable(enabled = !isLoadingMoreStudios) {
-                                                    loadedStudioCount = (loadedStudioCount + studioBatchSize)
-                                                        .coerceAtMost(customizableStudios.size)
-                                                }
-                                                .padding(horizontal = 20.dp, vertical = 12.dp)
-                                                .testTag("studio_logo_lazy_loading_indicator"),
-                                            horizontalArrangement = Arrangement.Center,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            CircularProgressIndicator(
-                                                color = accent,
-                                                strokeWidth = 2.dp,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(10.dp))
-                                            Text(
-                                                text = "Loading more catalogues (${displayedStudios.size}/${customizableStudios.size})...",
-                                                color = palette.textSecondary,
-                                                fontSize = 12.5.sp,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        }
-                        }
+                        FollowedStudiosLogoCustomizationSection(
+                            viewModel = viewModel,
+                            allStudios = allStudios,
+                            currentSettings = currentSettingsUpdated,
+                            studioLogoConfigs = studioLogoConfigs,
+                            maxCardHeight = maxCardHeight,
+                            requestedScrollStudioKey = requestedScrollStudioKey,
+                            onScrollRequestHandled = { requestedScrollStudioKey = null },
+                            onSelectStudio = { selectedStudioForLogoDialog = it },
+                            settingsColors = settingsColors,
+                            palette = palette,
+                            accent = accent
+                        )
                     }
                 }
             }
@@ -2105,20 +1554,803 @@ fun CataloguesManagementSection(
             isBetaTest = LocalBetaTestPrivacy.current,
             onDismiss = { selectedStudioForLogoDialog = null },
             onSave = { updatedConfig ->
-                val updatedMap = parseStudioLogoConfigs(currentSettingsUpdated.studioLogoConfigsJson).toMutableMap()
-                if (updatedConfig.isDefaultFor(targetStudio.key)) {
-                    updatedMap.remove(targetStudio.key)
-                } else {
-                    updatedMap[targetStudio.key] = updatedConfig
+                viewModel.updateSettings { current ->
+                    val updatedMap = parseStudioLogoConfigs(current.studioLogoConfigsJson).toMutableMap()
+                    if (updatedConfig.isDefaultFor(targetStudio.key)) {
+                        updatedMap.remove(targetStudio.key)
+                    } else {
+                        updatedMap[targetStudio.key] = updatedConfig
+                    }
+                    val nextJson = serializeStudioLogoConfigs(updatedMap)
+                    if (nextJson == current.studioLogoConfigsJson) current else current.copy(studioLogoConfigsJson = nextJson)
                 }
-                viewModel.updateSettings(
-                    currentSettingsUpdated.copy(
-                        studioLogoConfigsJson = serializeStudioLogoConfigs(updatedMap)
-                    )
-                )
                 selectedStudioForLogoDialog = null
             }
         )
+    }
+}
+
+@Composable
+private fun CatalogManageRow(
+    item: ManageableCatalogItem,
+    rank: Int,
+    displayTitle: String,
+    displaySubtitle: String,
+    isVisible: Boolean,
+    isBeingDragged: Boolean,
+    isElevatedDrag: Boolean,
+    isSettlingDrop: Boolean,
+    isEditingThisRank: Boolean,
+    isSearchFiltering: Boolean,
+    isReorderGestureEnabled: Boolean,
+    isReorderGestureEnabledState: Boolean,
+    isAnyDragActiveState: Boolean,
+    rankDraftValue: TextFieldValue,
+    onRankDraftValueChange: (TextFieldValue) -> Unit,
+    rankFocusRequester: FocusRequester,
+    onRankFocusChanged: (Boolean) -> Unit,
+    onStartRankEdit: () -> Unit,
+    onCommitRankEdit: () -> Unit,
+    onOpenRename: () -> Unit,
+    onToggleVisibility: (Boolean) -> Unit,
+    onRequestDelete: () -> Unit,
+    dragTranslationProvider: () -> Float,
+    rankZoneWidthPx: Float,
+    switchAndHandleZoneWidthPx: Float,
+    accent: Color,
+    settingsColors: com.example.ui.components.SettingsColors,
+    palette: com.example.ui.theme.GoonyThemePalette,
+    opaqueCardRowBg: Color,
+    swipeScope: kotlinx.coroutines.CoroutineScope,
+    haptic: androidx.compose.ui.hapticfeedback.HapticFeedback,
+    density: androidx.compose.ui.unit.Density
+) {
+    val swipeOffsetX = remember(item.id) { Animatable(0f) }
+    var rowWidthPx by remember(item.id) { mutableFloatStateOf(0f) }
+    var armedForDelete by remember(item.id) { mutableStateOf(false) }
+
+    LaunchedEffect(isBeingDragged, isReorderGestureEnabled) {
+        if ((isBeingDragged || !isReorderGestureEnabled) && swipeOffsetX.value != 0f) {
+            armedForDelete = false
+            swipeOffsetX.snapTo(0f)
+        }
+    }
+
+    val minThresholdPx = remember(density) { with(density) { 88.dp.toPx() } }
+    val maxThresholdPx = remember(density) { with(density) { 132.dp.toPx() } }
+    val swipeThresholdPx = if (rowWidthPx > 0f) {
+        (rowWidthPx * 0.30f).coerceIn(minThresholdPx, maxThresholdPx)
+    } else {
+        minThresholdPx
+    }
+    val maxSwipePx = if (rowWidthPx > 0f) {
+        (rowWidthPx * 0.44f).coerceAtLeast(swipeThresholdPx + 24f)
+    } else {
+        maxThresholdPx + 32f
+    }
+
+    val isSwipeRevealed by remember(item.id) {
+        derivedStateOf { abs(swipeOffsetX.value) > 0.5f }
+    }
+    val isSwipingRight by remember(item.id) {
+        derivedStateOf { swipeOffsetX.value > 0f }
+    }
+    val isSwipeArmed by remember(item.id, swipeThresholdPx) {
+        derivedStateOf { abs(swipeOffsetX.value) >= swipeThresholdPx }
+    }
+    val dragScale by animateFloatAsState(
+        targetValue = if (isBeingDragged) 1.015f else 1f,
+        animationSpec = spring(
+            dampingRatio = 0.82f,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "catalog_drag_scale"
+    )
+    val dragShadowElevationPx = remember(density, isBeingDragged) {
+        with(density) { if (isBeingDragged) 10.dp.toPx() else 0f }
+    }
+
+    val rankBadgeBg by animateColorAsState(
+        targetValue = when {
+            isEditingThisRank -> accent.copy(alpha = 0.16f)
+            isBeingDragged -> accent
+            else -> settingsColors.buttonContainer
+        },
+        animationSpec = com.example.ui.components.AppMotion.DefaultColorSpec,
+        label = "catalog_rank_badge_bg"
+    )
+    val rankBadgeTextColor by animateColorAsState(
+        targetValue = when {
+            isEditingThisRank -> accent
+            isBeingDragged -> Color.White
+            isVisible -> settingsColors.textPrimary
+            else -> settingsColors.textSecondary
+        },
+        animationSpec = com.example.ui.components.AppMotion.DefaultColorSpec,
+        label = "catalog_rank_badge_text"
+    )
+
+    val placementModifier = if (isElevatedDrag) {
+        Modifier.zIndex(10f)
+    } else {
+        Modifier.zIndex(0f)
+    }
+
+    val latestReorderEnabled by rememberUpdatedState(isReorderGestureEnabledState)
+    val latestAnyDragActive by rememberUpdatedState(isAnyDragActiveState)
+    val latestSwipeThreshold by rememberUpdatedState(swipeThresholdPx)
+    val latestMaxSwipe by rememberUpdatedState(maxSwipePx)
+
+    Box(
+        modifier = placementModifier
+            .fillMaxWidth()
+            .onSizeChanged { rowWidthPx = it.width.toFloat() }
+            .graphicsLayer {
+                translationY = dragTranslationProvider()
+                scaleX = dragScale
+                scaleY = dragScale
+                shadowElevation = dragShadowElevationPx
+                alpha = 1f
+                shape = RectangleShape
+                clip = !isBeingDragged
+            }
+            .background(color = opaqueCardRowBg, shape = RectangleShape)
+            .pointerInput(item.id) {
+                var allowHorizontalSwipe = true
+                detectHorizontalDragGestures(
+                    onDragStart = { startOffset ->
+                        allowHorizontalSwipe = latestReorderEnabled &&
+                            !latestAnyDragActive &&
+                            startOffset.x >= rankZoneWidthPx &&
+                            startOffset.x < (size.width - switchAndHandleZoneWidthPx)
+                        armedForDelete = false
+                    },
+                    onHorizontalDrag = { change, dragAmount ->
+                        if (!allowHorizontalSwipe || !latestReorderEnabled || latestAnyDragActive) {
+                            return@detectHorizontalDragGestures
+                        }
+                        change.consume()
+                        val threshold = latestSwipeThreshold
+                        val maxPull = latestMaxSwipe
+                        val current = swipeOffsetX.value
+                        val resistance = if (abs(current) > threshold) 0.35f else 1f
+                        val target = (current + dragAmount * resistance).coerceIn(-maxPull, maxPull)
+                        val crossedNow = abs(target) >= threshold
+                        if (crossedNow && !armedForDelete) {
+                            armedForDelete = true
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        } else if (!crossedNow && armedForDelete) {
+                            armedForDelete = false
+                        }
+                        swipeScope.launch {
+                            swipeOffsetX.snapTo(target)
+                        }
+                    },
+                    onDragEnd = {
+                        if (!allowHorizontalSwipe) return@detectHorizontalDragGestures
+                        val shouldConfirmDelete = latestReorderEnabled &&
+                            !latestAnyDragActive &&
+                            abs(swipeOffsetX.value) >= latestSwipeThreshold
+                        armedForDelete = false
+                        swipeScope.launch {
+                            swipeOffsetX.animateTo(
+                                targetValue = 0f,
+                                animationSpec = com.example.ui.components.AppMotion.DefaultFloatSpec
+                            )
+                        }
+                        if (shouldConfirmDelete) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onRequestDelete()
+                        }
+                    },
+                    onDragCancel = {
+                        armedForDelete = false
+                        swipeScope.launch {
+                            swipeOffsetX.animateTo(
+                                targetValue = 0f,
+                                animationSpec = com.example.ui.components.AppMotion.DefaultFloatSpec
+                            )
+                        }
+                    }
+                )
+            }
+            .testTag("catalog_manage_row_${item.id}")
+    ) {
+        if (isSwipeRevealed && !isBeingDragged) {
+            val foregroundContentColor = if (isSwipeArmed) Color.White else settingsColors.danger
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(
+                        if (isSwipeArmed) settingsColors.danger.copy(alpha = 0.92f)
+                        else settingsColors.danger.copy(alpha = 0.24f)
+                    )
+                    .padding(horizontal = 20.dp),
+                contentAlignment = if (isSwipingRight) Alignment.CenterStart else Alignment.CenterEnd
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.graphicsLayer {
+                        val progress = (abs(swipeOffsetX.value) / swipeThresholdPx).coerceIn(0f, 1f)
+                        val iconScale = if (isSwipeArmed) 1.12f else 0.84f + (0.16f * progress)
+                        scaleX = iconScale
+                        scaleY = iconScale
+                        alpha = (progress * 1.25f).coerceIn(0f, 1f)
+                    }
+                ) {
+                    if (!isSwipingRight) {
+                        Text(
+                            text = if (isSwipeArmed) "Release to Delete" else "Delete",
+                            color = foregroundContentColor,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                    Icon(
+                        imageVector = appIcon(AppIconRole.DELETE),
+                        contentDescription = "Delete $displayTitle",
+                        tint = foregroundContentColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    if (isSwipingRight) {
+                        Text(
+                            text = if (isSwipeArmed) "Release to Delete" else "Delete",
+                            color = foregroundContentColor,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer {
+                    translationX = if (isBeingDragged) 0f else swipeOffsetX.value
+                }
+                .background(opaqueCardRowBg)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, end = 14.dp, top = 7.dp, bottom = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .clickable(
+                                enabled = !isAnyDragActiveState && !isSwipeRevealed,
+                                role = Role.Button
+                            ) {
+                                if (!isEditingThisRank) {
+                                    onStartRankEdit()
+                                }
+                            }
+                            .testTag("catalog_rank_trigger_${item.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .graphicsLayer {
+                                    alpha = if (isVisible || isBeingDragged || isEditingThisRank) 1f else 0.62f
+                                }
+                                .clip(CircleShape)
+                                .background(rankBadgeBg)
+                                .then(
+                                    if (isEditingThisRank) {
+                                        Modifier.border(1.5.dp, accent, CircleShape)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .testTag("catalog_rank_badge_${item.id}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isEditingThisRank) {
+                                LaunchedEffect(item.id) {
+                                    delay(35L)
+                                    runCatching { rankFocusRequester.requestFocus() }
+                                }
+                                BasicTextField(
+                                    value = rankDraftValue,
+                                    onValueChange = { incoming ->
+                                        val digitsOnly = incoming.text.filter { it.isDigit() }.take(3)
+                                        val clampedSelection = TextRange(
+                                            incoming.selection.start.coerceIn(0, digitsOnly.length),
+                                            incoming.selection.end.coerceIn(0, digitsOnly.length)
+                                        )
+                                        onRankDraftValueChange(
+                                            incoming.copy(
+                                                text = digitsOnly,
+                                                selection = clampedSelection
+                                            )
+                                        )
+                                    },
+                                    singleLine = true,
+                                    textStyle = TextStyle(
+                                        color = settingsColors.textPrimary,
+                                        fontSize = if (rankDraftValue.text.length >= 3) 10.sp else 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        textAlign = TextAlign.Center
+                                    ),
+                                    cursorBrush = SolidColor(accent),
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Number,
+                                        imeAction = ImeAction.Done
+                                    ),
+                                    keyboardActions = KeyboardActions(
+                                        onDone = { onCommitRankEdit() }
+                                    ),
+                                    decorationBox = { innerTextField ->
+                                        Box(
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            innerTextField()
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .focusRequester(rankFocusRequester)
+                                        .onFocusChanged { focusState ->
+                                            onRankFocusChanged(focusState.isFocused)
+                                        }
+                                        .testTag("catalog_rank_input_${item.id}")
+                                )
+                            } else {
+                                Text(
+                                    text = rank.toString(),
+                                    color = rankBadgeTextColor,
+                                    fontSize = if (rank >= 100) 10.5.sp else 12.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(4.dp))
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(
+                                enabled = !isAnyDragActiveState && !isSwipeRevealed
+                            ) {
+                                onOpenRename()
+                            }
+                            .padding(start = 2.dp, end = 8.dp, top = 4.dp, bottom = 4.dp)
+                            .testTag("catalog_rename_trigger_${item.id}")
+                    ) {
+                        Text(
+                            text = displayTitle,
+                            color = if (isVisible) palette.textPrimary else palette.textPrimary.copy(alpha = 0.72f),
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+
+                        Spacer(modifier = Modifier.height(2.dp))
+
+                        Text(
+                            text = displaySubtitle,
+                            color = palette.textSecondary,
+                            fontSize = 12.5.sp,
+                            lineHeight = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AppSwitch(
+                        checked = isVisible,
+                        onCheckedChange = onToggleVisibility,
+                        modifier = Modifier.testTag("catalog_visibility_switch_${item.id}")
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .testTag("drag_handle_${item.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = appIcon(AppIconRole.DRAG_HANDLE),
+                            contentDescription = if (isSearchFiltering) {
+                                "Reordering paused while searching"
+                            } else {
+                                "Drag to reorder $displayTitle"
+                            },
+                            tint = when {
+                                isBeingDragged -> accent
+                                !isReorderGestureEnabled -> palette.textSecondary.copy(alpha = 0.28f)
+                                else -> palette.textSecondary.copy(alpha = 0.85f)
+                            },
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FollowedStudiosLogoCustomizationSection(
+    viewModel: MainViewModel,
+    allStudios: List<StudioEntity>,
+    currentSettings: SettingsEntity,
+    studioLogoConfigs: Map<String, StudioLogoConfig>,
+    maxCardHeight: androidx.compose.ui.unit.Dp,
+    requestedScrollStudioKey: String?,
+    onScrollRequestHandled: () -> Unit,
+    onSelectStudio: (CustomizableCatalogStudio) -> Unit,
+    settingsColors: com.example.ui.components.SettingsColors,
+    palette: com.example.ui.theme.GoonyThemePalette,
+    accent: Color
+) {
+    val homeStashScenes by viewModel.homeStashTrendingScenes.collectAsStateWithLifecycle()
+    val homeJavStashScenes by viewModel.homeJavStashTrendingScenes.collectAsStateWithLifecycle()
+    val homeSexMexScenes by viewModel.homeSexMexLatestScenes.collectAsStateWithLifecycle()
+    val savedActorCatalogs by viewModel.savedActorCatalogs.collectAsStateWithLifecycle()
+    val savedStudioCatalogs by viewModel.savedStudioCatalogs.collectAsStateWithLifecycle()
+    val customPornhubCatalogScenes by viewModel.customPornhubCatalogScenes.collectAsStateWithLifecycle()
+    val customXhamsterCatalogScenes by viewModel.customXhamsterCatalogScenes.collectAsStateWithLifecycle()
+
+    val basicInitialStudios = remember(allStudios) {
+        buildFollowedCustomizableStudios(followedStudios = allStudios)
+    }
+
+    val customizableStudios by produceState(
+        initialValue = basicInitialStudios,
+        allStudios,
+        homeStashScenes,
+        homeJavStashScenes,
+        homeSexMexScenes,
+        savedActorCatalogs,
+        savedStudioCatalogs,
+        customPornhubCatalogScenes,
+        customXhamsterCatalogScenes
+    ) {
+        value = withContext(Dispatchers.Default) {
+            buildFollowedCustomizableStudios(
+                followedStudios = allStudios,
+                savedStudioCatalogs = savedStudioCatalogs,
+                homeStashScenes = homeStashScenes,
+                homeJavStashScenes = homeJavStashScenes,
+                homeSexMexScenes = homeSexMexScenes,
+                savedActorCatalogs = savedActorCatalogs,
+                customPornhubCatalogScenes = customPornhubCatalogScenes,
+                customXhamsterCatalogScenes = customXhamsterCatalogScenes
+            )
+        }
+    }
+
+    val studioLogoListState = com.example.ui.components.rememberRestorableLazyListState(
+        scrollKey = "settings_studio_logos_list",
+        viewModel = viewModel,
+        itemCount = customizableStudios.size
+    )
+    val studioBatchSize = 6
+    var loadedStudioCount by remember {
+        mutableIntStateOf(minOf(studioBatchSize, customizableStudios.size.coerceAtLeast(studioBatchSize)))
+    }
+
+    LaunchedEffect(requestedScrollStudioKey, customizableStudios) {
+        val targetKey = requestedScrollStudioKey ?: return@LaunchedEffect
+        val matchedIdx = customizableStudios.indexOfFirst { it.key == targetKey }
+        if (matchedIdx >= 0) {
+            if (loadedStudioCount <= matchedIdx + 1) {
+                loadedStudioCount = maxOf(loadedStudioCount, matchedIdx + 2)
+            }
+            delay(160L)
+            runCatching { studioLogoListState.scrollToItem(matchedIdx) }
+        }
+        onScrollRequestHandled()
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        SettingsDivider()
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    viewModel.updateSettings { current ->
+                        current.copy(javstashLogoOnLandscape = !current.javstashLogoOnLandscape)
+                    }
+                }
+                .padding(horizontal = 20.dp, vertical = 14.dp)
+                .testTag("javstash_logo_on_landscape_row"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 16.dp)
+            ) {
+                Text(
+                    text = "JAVStash Logo on Landscape",
+                    color = palette.textPrimary,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = "Display studio logos on all JAVStash landscape cards (Off by default)",
+                    color = palette.textSecondary,
+                    fontSize = 12.8.sp,
+                    lineHeight = 17.sp
+                )
+            }
+
+            AppSwitch(
+                checked = currentSettings.javstashLogoOnLandscape,
+                onCheckedChange = { checked ->
+                    viewModel.updateSettings { current ->
+                        if (current.javstashLogoOnLandscape == checked) current else current.copy(javstashLogoOnLandscape = checked)
+                    }
+                },
+                modifier = Modifier.testTag("javstash_logo_on_landscape_switch")
+            )
+        }
+
+        if (customizableStudios.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("studio_logo_empty_followed_state")
+            ) {
+                SettingsDivider()
+                Text(
+                    text = "No followed studios yet — follow a studio to customize its landscape logo.",
+                    color = palette.textSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp)
+                )
+            }
+        } else {
+            var isLoadingMoreStudios by remember { mutableStateOf(false) }
+
+            LaunchedEffect(customizableStudios.size) {
+                if (customizableStudios.isEmpty()) {
+                    loadedStudioCount = 0
+                } else if (loadedStudioCount < studioBatchSize) {
+                    loadedStudioCount = minOf(studioBatchSize, customizableStudios.size)
+                } else if (loadedStudioCount > customizableStudios.size) {
+                    loadedStudioCount = customizableStudios.size
+                }
+            }
+
+            val displayedStudios = remember(customizableStudios, loadedStudioCount) {
+                customizableStudios.take(loadedStudioCount.coerceAtMost(customizableStudios.size))
+            }
+            val hasMoreStudios = displayedStudios.size < customizableStudios.size
+            val totalStudiosState by rememberUpdatedState(customizableStudios.size)
+            val displayedCountState by rememberUpdatedState(displayedStudios.size)
+
+            LaunchedEffect(studioLogoListState) {
+                snapshotFlow {
+                    val layoutInfo = studioLogoListState.layoutInfo
+                    val lastVisibleIdx = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                    Triple(lastVisibleIdx, displayedCountState, totalStudiosState)
+                }.collect { (lastVisibleIdx, currentDisplayed, totalCount) ->
+                    if (currentDisplayed < totalCount &&
+                        lastVisibleIdx >= (currentDisplayed - 2).coerceAtLeast(0) &&
+                        !isLoadingMoreStudios
+                    ) {
+                        isLoadingMoreStudios = true
+                        delay(120L)
+                        loadedStudioCount = (loadedStudioCount + studioBatchSize).coerceAtMost(totalCount)
+                        isLoadingMoreStudios = false
+                    }
+                }
+            }
+
+            fun toggleStudioLogoEnabled(studioKey: String, enabled: Boolean) {
+                viewModel.updateSettings { current ->
+                    val updatedMap = parseStudioLogoConfigs(current.studioLogoConfigsJson).toMutableMap()
+                    val existing = updatedMap[studioKey] ?: defaultStudioLogoConfigFor(studioKey)
+                    val nextConfig = existing.copy(enabled = enabled)
+                    if (nextConfig.isDefaultFor(studioKey)) {
+                        updatedMap.remove(studioKey)
+                    } else {
+                        updatedMap[studioKey] = nextConfig
+                    }
+                    val nextJson = serializeStudioLogoConfigs(updatedMap)
+                    if (nextJson == current.studioLogoConfigsJson) current else current.copy(studioLogoConfigsJson = nextJson)
+                }
+            }
+
+            Column(modifier = Modifier.fillMaxWidth()) {
+                SettingsDivider()
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Studio Logo Position & Size (${displayedStudios.size}/${customizableStudios.size})",
+                        color = palette.textMuted,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    if (studioLogoConfigs.isNotEmpty()) {
+                        Text(
+                            text = "Reset All",
+                            color = accent,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    viewModel.updateSettings { current ->
+                                        if (current.studioLogoConfigsJson == "{}") current
+                                        else current.copy(studioLogoConfigsJson = "{}")
+                                    }
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .testTag("reset_all_studio_logos_button")
+                        )
+                    }
+                }
+
+                LazyColumn(
+                    state = studioLogoListState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = maxCardHeight)
+                        .testTag("studio_logo_lazy_list"),
+                    contentPadding = PaddingValues(vertical = 0.dp)
+                ) {
+                    itemsIndexed(
+                        items = displayedStudios,
+                        key = { _, studioItem -> studioItem.key },
+                        contentType = { _, _ -> "studio_logo_item" }
+                    ) { idx, studioItem ->
+                        val cfg = studioLogoConfigs[studioItem.key] ?: defaultStudioLogoConfigFor(studioItem.key)
+                        val isLogoEnabled = cfg.enabled
+                        val pct = (cfg.scale * 100f).roundToInt().coerceAtLeast(1)
+                        val shadowPct = (cfg.shadowIntensity * 100f).roundToInt()
+                        val xPct = (cfg.xPos * 100f).roundToInt()
+                        val yPct = (cfg.yPos * 100f).roundToInt()
+                        val isCustomized = studioLogoConfigs.containsKey(studioItem.key)
+
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onSelectStudio(studioItem)
+                                    }
+                                    .padding(start = 20.dp, end = 14.dp, top = 11.dp, bottom = 11.dp)
+                                    .testTag("customize_studio_logo_${studioItem.key}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 10.dp)
+                                ) {
+                                    Text(
+                                        text = studioItem.name,
+                                        color = if (isLogoEnabled) palette.textPrimary else palette.textPrimary.copy(alpha = 0.62f),
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = if (isLogoEnabled) {
+                                            "${cfg.corner.label} ($xPct%, $yPct%)  •  Size $pct%  •  Shadow $shadowPct%"
+                                        } else {
+                                            "Disabled  •  ${cfg.corner.label} ($xPct%, $yPct%)  •  Size $pct%"
+                                        },
+                                        color = when {
+                                            !isLogoEnabled -> palette.textMuted
+                                            isCustomized -> accent
+                                            else -> palette.textSecondary
+                                        },
+                                        fontSize = 12.2.sp,
+                                        fontWeight = if (isCustomized && isLogoEnabled) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    StudioSmallLogoPreview(
+                                        studioItem = studioItem,
+                                        stashDbApiKey = if (studioItem.isJavStash) {
+                                            currentSettings.javstashApiKey.ifBlank { com.example.data.TestDefaults.JAVSTASH_KEY }
+                                        } else {
+                                            currentSettings.stashDbApiKey
+                                        },
+                                        isEnabled = isLogoEnabled,
+                                        settingsColors = settingsColors
+                                    )
+
+                                    AppSwitch(
+                                        checked = isLogoEnabled,
+                                        onCheckedChange = { checked ->
+                                            toggleStudioLogoEnabled(studioItem.key, checked)
+                                        },
+                                        modifier = Modifier.testTag("studio_logo_switch_${studioItem.key}")
+                                    )
+
+                                    SettingsNavigationChevron()
+                                }
+                            }
+
+                            if (idx < displayedStudios.lastIndex || hasMoreStudios) {
+                                SettingsDivider()
+                            }
+                        }
+                    }
+
+                    if (hasMoreStudios || isLoadingMoreStudios) {
+                        item(key = "studio_logo_lazy_loader_footer", contentType = "studio_logo_footer") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !isLoadingMoreStudios) {
+                                        loadedStudioCount = (loadedStudioCount + studioBatchSize)
+                                            .coerceAtMost(customizableStudios.size)
+                                    }
+                                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                                    .testTag("studio_logo_lazy_loading_indicator"),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CircularProgressIndicator(
+                                    color = accent,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = "Loading more catalogues (${displayedStudios.size}/${customizableStudios.size})...",
+                                    color = palette.textSecondary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2128,11 +2360,12 @@ private fun StudioSmallLogoPreview(
     stashDbApiKey: String,
     isEnabled: Boolean = true,
     asCircle: Boolean = false,
-    circleSize: androidx.compose.ui.unit.Dp = 44.dp
+    circleSize: androidx.compose.ui.unit.Dp = 44.dp,
+    settingsColors: com.example.ui.components.SettingsColors = rememberSettingsColors()
 ) {
     val context = LocalContext.current
     val palette = LocalVaultPalette.current
-    val settingsColors = rememberSettingsColors()
+    val density = LocalDensity.current
     var resolvedLogoUrl by remember(studioItem.key, studioItem.logoUrl) {
         mutableStateOf(
             studioItem.logoUrl?.takeIf { it.isNotBlank() }
@@ -2140,7 +2373,7 @@ private fun StudioSmallLogoPreview(
         )
     }
 
-    LaunchedEffect(studioItem.name, studioItem.logoUrl, studioItem.isJavStash) {
+    LaunchedEffect(studioItem.name, studioItem.logoUrl, studioItem.isJavStash, stashDbApiKey) {
         if (resolvedLogoUrl.isNullOrBlank()) {
             // Small debounce so fast scrolling in LazyColumn only resolves visible items
             delay(90L)
@@ -2150,6 +2383,13 @@ private fun StudioSmallLogoPreview(
                 isJavStash = studioItem.isJavStash
             )
         }
+    }
+
+    val targetWidthPx = remember(asCircle, circleSize, density) {
+        with(density) { (if (asCircle) circleSize else 52.dp).roundToPx().coerceAtLeast(32) }
+    }
+    val targetHeightPx = remember(asCircle, circleSize, density) {
+        with(density) { (if (asCircle) circleSize else 28.dp).roundToPx().coerceAtLeast(32) }
     }
 
     val containerModifier = if (asCircle) {
@@ -2173,12 +2413,16 @@ private fun StudioSmallLogoPreview(
     ) {
         val cleanUrl = resolvedLogoUrl?.trim().orEmpty()
         if (cleanUrl.isNotEmpty()) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
+            val logoRequest = remember(cleanUrl, targetWidthPx, targetHeightPx, context) {
+                ImageRequest.Builder(context)
                     .data(cleanUrl)
+                    .size(targetWidthPx, targetHeightPx)
                     .crossfade(false)
                     .allowHardware(true)
-                    .build(),
+                    .build()
+            }
+            AsyncImage(
+                model = logoRequest,
                 contentDescription = studioItem.name,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.fillMaxSize()
@@ -4379,37 +4623,67 @@ internal fun buildFollowedCustomizableStudios(
 ): List<CustomizableCatalogStudio> {
     if (followedStudios.isEmpty()) return emptyList()
 
-    val coverByStudioKey = HashMap<String, String>()
+    val followedKeySet = HashSet<String>(followedStudios.size)
+    val studioKeysInOrder = ArrayList<String>(followedStudios.size)
+    for (studio in followedStudios) {
+        val sKey = normalizeStudioConfigKey(studio.name.trim())
+        if (sKey.isNotEmpty()) {
+            followedKeySet.add(sKey)
+            studioKeysInOrder.add(sKey)
+        } else {
+            studioKeysInOrder.add("")
+        }
+    }
+    if (followedKeySet.isEmpty()) return emptyList()
+
+    val coverByStudioKey = HashMap<String, String>(followedKeySet.size)
     for ((studioName, scenes) in savedStudioCatalogs) {
         val key = normalizeStudioConfigKey(studioName)
-        if (key.isNotEmpty() && !coverByStudioKey.containsKey(key)) {
+        if (key in followedKeySet && !coverByStudioKey.containsKey(key)) {
             scenes.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl?.trim()?.let { cover ->
                 coverByStudioKey[key] = cover
+            }
+            if (coverByStudioKey.size >= followedKeySet.size) break
+        }
+    }
+
+    fun scanScenesForCovers(scenes: List<StashScene>) {
+        if (coverByStudioKey.size >= followedKeySet.size || scenes.isEmpty()) return
+        for (scene in scenes) {
+            val cover = scene.coverUrl?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val sName = scene.studioName?.trim().orEmpty()
+            if (sName.isEmpty()) continue
+            val key = normalizeStudioConfigKey(sName)
+            if (key in followedKeySet && !coverByStudioKey.containsKey(key)) {
+                coverByStudioKey[key] = cover
+                if (coverByStudioKey.size >= followedKeySet.size) return
             }
         }
     }
 
-    val fallbackScenes = buildList {
-        addAll(homeStashScenes)
-        addAll(homeJavStashScenes)
-        addAll(homeSexMexScenes)
-        savedActorCatalogs.values.forEach { addAll(it) }
-        customPornhubCatalogScenes.values.forEach { addAll(it) }
-        customXhamsterCatalogScenes.values.forEach { addAll(it) }
-    }
-    for (scene in fallbackScenes) {
-        val sName = scene.studioName?.trim().orEmpty()
-        val key = normalizeStudioConfigKey(sName)
-        val cover = scene.coverUrl?.trim()?.takeIf { it.isNotEmpty() }
-        if (key.isNotEmpty() && cover != null && !coverByStudioKey.containsKey(key)) {
-            coverByStudioKey[key] = cover
+    if (coverByStudioKey.size < followedKeySet.size) {
+        scanScenesForCovers(homeStashScenes)
+        scanScenesForCovers(homeJavStashScenes)
+        scanScenesForCovers(homeSexMexScenes)
+        for (scenes in savedActorCatalogs.values) {
+            if (coverByStudioKey.size >= followedKeySet.size) break
+            scanScenesForCovers(scenes)
+        }
+        for (scenes in customPornhubCatalogScenes.values) {
+            if (coverByStudioKey.size >= followedKeySet.size) break
+            scanScenesForCovers(scenes)
+        }
+        for (scenes in customXhamsterCatalogScenes.values) {
+            if (coverByStudioKey.size >= followedKeySet.size) break
+            scanScenesForCovers(scenes)
         }
     }
 
-    val map = LinkedHashMap<String, CustomizableCatalogStudio>()
-    for (studio in followedStudios) {
+    val map = LinkedHashMap<String, CustomizableCatalogStudio>(followedKeySet.size)
+    for (idx in followedStudios.indices) {
+        val studio = followedStudios[idx]
         val sName = studio.name.trim()
-        val sKey = normalizeStudioConfigKey(sName)
+        val sKey = studioKeysInOrder[idx]
         if (sKey.isEmpty()) continue
         val logo = (studio.logoUrl ?: studio.imageUrl)?.trim()?.takeIf { it.isNotEmpty() }
         val previewCover = coverByStudioKey[sKey]

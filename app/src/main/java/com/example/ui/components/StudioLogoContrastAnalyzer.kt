@@ -61,8 +61,11 @@ data class StudioCircleBgResolution(
 object StudioLogoContrastAnalyzer {
 
     private const val PREFS_NAME = "studio_logo_contrast_cache_v1"
+    private const val PREFS_ORDER_KEY = "__key_order_v1"
+    private const val MAX_PERSISTED_CONTRAST_ENTRIES = 256
     private val autoBgCache = android.util.LruCache<String, Color>(128)
     private val inFlightUrlTasks = ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Color>>()
+    private val prefsLock = Any()
 
     fun getCachedAutoColor(key: String): Color? = autoBgCache.get(key)
 
@@ -73,7 +76,7 @@ object StudioLogoContrastAnalyzer {
     private fun readPersistedColor(context: android.content.Context, key: String): Color? {
         return try {
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
-            if (prefs.contains(key)) {
+            if (key != PREFS_ORDER_KEY && prefs.contains(key)) {
                 Color(prefs.getInt(key, android.graphics.Color.BLACK))
             } else {
                 null
@@ -85,8 +88,35 @@ object StudioLogoContrastAnalyzer {
 
     private fun persistColor(context: android.content.Context, key: String, color: Color) {
         try {
-            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
-            prefs.edit().putInt(key, color.toArgb()).apply()
+            synchronized(prefsLock) {
+                val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
+                val editor = prefs.edit().putInt(key, color.toArgb())
+                val existingOrder = prefs.getString(PREFS_ORDER_KEY, null)
+                    ?.split('\n')
+                    ?.filter { it.isNotEmpty() && it != key }
+                    .orEmpty()
+                    .toMutableList()
+                existingOrder.add(key)
+                if (existingOrder.size > MAX_PERSISTED_CONTRAST_ENTRIES) {
+                    val toDrop = existingOrder.size - MAX_PERSISTED_CONTRAST_ENTRIES
+                    repeat(toDrop) {
+                        val dropped = existingOrder.removeAt(0)
+                        editor.remove(dropped)
+                    }
+                }
+                // Also prune any legacy untracked keys if total prefs count still exceeds bound
+                val allKeys = prefs.all.keys
+                if (allKeys.size > MAX_PERSISTED_CONTRAST_ENTRIES + 32) {
+                    val keepSet = existingOrder.toHashSet()
+                    for (existingKey in allKeys) {
+                        if (existingKey != PREFS_ORDER_KEY && existingKey != key && existingKey !in keepSet) {
+                            editor.remove(existingKey)
+                        }
+                    }
+                }
+                editor.putString(PREFS_ORDER_KEY, existingOrder.joinToString("\n"))
+                editor.apply()
+            }
         } catch (_: Exception) {}
     }
 

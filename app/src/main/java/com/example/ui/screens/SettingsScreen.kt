@@ -34,7 +34,12 @@ import com.example.ui.theme.icons.LocalAppIconStyle
 import com.example.ui.theme.icons.appIcon
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+
+private val hasVerifiedNotificationInfraThisSession = AtomicBoolean(false)
 
 private fun resolveSettingsSection(raw: String?): SettingsSection? = when (raw?.trim()?.uppercase(java.util.Locale.US)) {
     "DISPLAY" -> SettingsSection.DISPLAY
@@ -65,90 +70,9 @@ fun SettingsScreen(
     val latestSettings by rememberUpdatedState(currentSettings)
     val supabaseSyncState by viewModel.supabaseSyncState.collectAsStateWithLifecycle()
 
-    var themeName by remember(currentSettings.currentTheme) { mutableStateOf(currentSettings.currentTheme) }
-    var accentHex by remember(currentSettings.accentColorHex) { mutableStateOf(currentSettings.accentColorHex) }
-
-    var torboxKey by remember { mutableStateOf(currentSettings.torboxApiKey) }
-    var lastPersistedTorboxKey by remember { mutableStateOf(currentSettings.torboxApiKey) }
-    var rdKey by remember { mutableStateOf(currentSettings.realDebridApiKey) }
-    var lastPersistedRdKey by remember { mutableStateOf(currentSettings.realDebridApiKey) }
-    var stashDbKey by remember { mutableStateOf(currentSettings.stashDbApiKey) }
-    var lastPersistedStashDbKey by remember { mutableStateOf(currentSettings.stashDbApiKey) }
-    var showStashDbKey by remember { mutableStateOf(false) }
-    var javstashKey by remember { mutableStateOf(currentSettings.javstashApiKey) }
-    var lastPersistedJavstashKey by remember { mutableStateOf(currentSettings.javstashApiKey) }
-    var showJavstashKey by remember { mutableStateOf(false) }
-    var geminiKey by remember { mutableStateOf(currentSettings.geminiApiKey) }
-    var lastPersistedGeminiKey by remember { mutableStateOf(currentSettings.geminiApiKey) }
-    var showGeminiKey by remember { mutableStateOf(false) }
-
-    // Keep local inputs synchronized whenever settings change externally (e.g. Cloud Restore / Import)
-    LaunchedEffect(currentSettings.torboxApiKey) {
-        if (currentSettings.torboxApiKey != lastPersistedTorboxKey) {
-            torboxKey = currentSettings.torboxApiKey
-            lastPersistedTorboxKey = currentSettings.torboxApiKey
-        }
-    }
-    LaunchedEffect(currentSettings.realDebridApiKey) {
-        if (currentSettings.realDebridApiKey != lastPersistedRdKey) {
-            rdKey = currentSettings.realDebridApiKey
-            lastPersistedRdKey = currentSettings.realDebridApiKey
-        }
-    }
-    LaunchedEffect(currentSettings.stashDbApiKey) {
-        if (currentSettings.stashDbApiKey != lastPersistedStashDbKey) {
-            stashDbKey = currentSettings.stashDbApiKey
-            lastPersistedStashDbKey = currentSettings.stashDbApiKey
-        }
-    }
-    LaunchedEffect(currentSettings.javstashApiKey) {
-        if (currentSettings.javstashApiKey != lastPersistedJavstashKey) {
-            javstashKey = currentSettings.javstashApiKey
-            lastPersistedJavstashKey = currentSettings.javstashApiKey
-        }
-    }
-    LaunchedEffect(currentSettings.geminiApiKey) {
-        if (currentSettings.geminiApiKey != lastPersistedGeminiKey) {
-            geminiKey = currentSettings.geminiApiKey
-            lastPersistedGeminiKey = currentSettings.geminiApiKey
-        }
-    }
-
-    fun flushPendingApiKeyEdits() {
-        val sanitizedRd = com.example.network.debrid.RealDebridProvider.sanitizeApiKey(rdKey)
-        val sanitizedTorbox = com.example.network.debrid.RealDebridProvider.sanitizeApiKey(torboxKey)
-        val trimmedStash = stashDbKey.trim()
-        val trimmedJav = javstashKey.trim()
-        val trimmedGemini = geminiKey.trim()
-        val base = latestSettings
-        if (sanitizedRd != base.realDebridApiKey ||
-            sanitizedTorbox != base.torboxApiKey ||
-            trimmedStash != base.stashDbApiKey ||
-            trimmedJav != base.javstashApiKey ||
-            trimmedGemini != base.geminiApiKey
-        ) {
-            lastPersistedRdKey = sanitizedRd
-            lastPersistedTorboxKey = sanitizedTorbox
-            lastPersistedStashDbKey = trimmedStash
-            lastPersistedJavstashKey = trimmedJav
-            lastPersistedGeminiKey = trimmedGemini
-            viewModel.updateSettings(
-                base.copy(
-                    realDebridApiKey = sanitizedRd,
-                    torboxApiKey = sanitizedTorbox,
-                    stashDbApiKey = trimmedStash,
-                    javstashApiKey = trimmedJav,
-                    geminiApiKey = trimmedGemini
-                )
-            )
-        }
-    }
-
-    // Debounced persistence prevents full SettingsScreen recompositions on every single keystroke
-    LaunchedEffect(rdKey, torboxKey, stashDbKey, javstashKey, geminiKey) {
-        delay(250L)
-        flushPendingApiKeyEdits()
-    }
+    // Flush callback registered only while SettingsSection.INTEGRATIONS is composed,
+    // isolating API key draft state from SettingsScreen root recompositions.
+    val flushIntegrationsRef = remember { mutableStateOf<(() -> Unit)?>(null) }
 
     val context = androidx.compose.ui.platform.LocalContext.current
     val currentScreen by viewModel.screenState.collectAsStateWithLifecycle()
@@ -181,9 +105,7 @@ fun SettingsScreen(
     fun dismissInputsAndFlush() {
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
-        if (currentSection == SettingsSection.INTEGRATIONS) {
-            flushPendingApiKeyEdits()
-        }
+        flushIntegrationsRef.value?.invoke()
     }
 
     LaunchedEffect(isSettingsScreenActive, pendingSettingsSectionRequest) {
@@ -237,7 +159,7 @@ fun SettingsScreen(
     }
     DisposableEffect(Unit) {
         onDispose {
-            flushPendingApiKeyEdits()
+            flushIntegrationsRef.value?.invoke()
             viewModel.setActiveSettingsSection(SettingsSection.MAIN_MENU)
         }
     }
@@ -390,79 +312,77 @@ fun SettingsScreen(
                                         .fillMaxWidth()
                                         .widthIn(max = 600.dp)
                                         .padding(horizontal = SettingsTokens.PageGutter),
-                                themeName = themeName,
-                                onThemeChange = {
-                                    themeName = it
-                                    viewModel.updateSettings(currentSettings.copy(currentTheme = it))
-                                },
-                                accentHex = accentHex,
-                                onAccentChange = {
-                                    accentHex = it
-                                    viewModel.updateSettings(currentSettings.copy(accentColorHex = it))
-                                },
-                                showManagementCards = currentSettings.showManagementCards,
-                                onShowManagementCardsChange = {
-                                    viewModel.updateSettings(currentSettings.copy(showManagementCards = it))
-                                },
-                                adaptiveCoverAspectRatio = currentSettings.adaptiveCoverAspectRatio,
-                                onAdaptiveCoverAspectRatioChange = {
-                                    viewModel.updateSettings(currentSettings.copy(adaptiveCoverAspectRatio = it))
-                                },
-                                enableVideoPlayerGestures = currentSettings.enableVideoPlayerGestures,
-                                onEnableVideoPlayerGesturesChange = {
-                                    viewModel.updateSettings(currentSettings.copy(enableVideoPlayerGestures = it))
-                                },
-                                lockInlinePlayerPortrait = currentSettings.lockInlinePlayerPortrait,
-                                onLockInlinePlayerPortraitChange = {
-                                    viewModel.updateSettings(currentSettings.copy(lockInlinePlayerPortrait = it))
-                                },
-                                navBarTransparency = currentSettings.navBarTransparency,
-                                onNavBarTransparencyChange = {
-                                    viewModel.updateSettings(currentSettings.copy(navBarTransparency = it))
-                                },
-                                navBarBlurDp = currentSettings.navBarBlurDp,
-                                onNavBarBlurDpChange = {
-                                    viewModel.updateSettings(currentSettings.copy(navBarBlurDp = it))
-                                },
-                                navBarActiveTabBlurDp = currentSettings.navBarActiveTabBlurDp,
-                                onNavBarActiveTabBlurDpChange = {
-                                    viewModel.updateSettings(currentSettings.copy(navBarActiveTabBlurDp = it))
-                                },
-                                navBarActiveTabIntensity = currentSettings.navBarActiveTabIntensity,
-                                onNavBarActiveTabIntensityChange = {
-                                    viewModel.updateSettings(currentSettings.copy(navBarActiveTabIntensity = it))
-                                },
-                                edgeEffectEnabled = currentSettings.edgeEffectEnabled,
-                                onEdgeEffectEnabledChange = {
-                                    viewModel.updateSettings(currentSettings.copy(edgeEffectEnabled = it))
-                                },
-                                iconStyle = currentSettings.iconStyle,
-                                onIconStyleChange = {
-                                    viewModel.updateSettings(currentSettings.copy(iconStyle = it))
-                                },
-                                highQualityJavPhotoset = currentSettings.highQualityJavPhotoset,
-                                onHighQualityJavPhotosetChange = {
-                                    viewModel.updateSettings(currentSettings.copy(highQualityJavPhotoset = it))
-                                },
-                                showKanimeCatalogIcons = currentSettings.showKanimeCatalogIcons,
-                                onShowKanimeCatalogIconsChange = {
-                                    viewModel.updateSettings(currentSettings.copy(showKanimeCatalogIcons = it))
-                                },
-                                showSavedPerformerHeartBadge = currentSettings.showSavedPerformerHeartBadge,
-                                onShowSavedPerformerHeartBadgeChange = {
-                                    viewModel.updateSettings(currentSettings.copy(showSavedPerformerHeartBadge = it))
-                                },
-                                showHeaderIconCircles = currentSettings.showHeaderIconCircles,
-                                onShowHeaderIconCirclesChange = {
-                                    viewModel.updateSettings(currentSettings.copy(showHeaderIconCircles = it))
-                                },
-                                animationDurationMs = currentSettings.animationDurationMs,
-                                onAnimationDurationMsChange = {
-                                    val clamped = com.example.ui.components.AppMotion.clampDurationMs(it)
-                                    com.example.ui.components.AppMotion.updateDurationMs(clamped)
-                                    viewModel.updateSettings(currentSettings.copy(animationDurationMs = clamped))
-                                }
-                            )
+                                    themeName = currentSettings.currentTheme,
+                                    onThemeChange = { next ->
+                                        viewModel.updateSettings { it.copy(currentTheme = next) }
+                                    },
+                                    accentHex = currentSettings.accentColorHex,
+                                    onAccentChange = { next ->
+                                        viewModel.updateSettings { it.copy(accentColorHex = next) }
+                                    },
+                                    showManagementCards = currentSettings.showManagementCards,
+                                    onShowManagementCardsChange = { next ->
+                                        viewModel.updateSettings { it.copy(showManagementCards = next) }
+                                    },
+                                    adaptiveCoverAspectRatio = currentSettings.adaptiveCoverAspectRatio,
+                                    onAdaptiveCoverAspectRatioChange = { next ->
+                                        viewModel.updateSettings { it.copy(adaptiveCoverAspectRatio = next) }
+                                    },
+                                    enableVideoPlayerGestures = currentSettings.enableVideoPlayerGestures,
+                                    onEnableVideoPlayerGesturesChange = { next ->
+                                        viewModel.updateSettings { it.copy(enableVideoPlayerGestures = next) }
+                                    },
+                                    lockInlinePlayerPortrait = currentSettings.lockInlinePlayerPortrait,
+                                    onLockInlinePlayerPortraitChange = { next ->
+                                        viewModel.updateSettings { it.copy(lockInlinePlayerPortrait = next) }
+                                    },
+                                    navBarTransparency = currentSettings.navBarTransparency,
+                                    onNavBarTransparencyChange = { next ->
+                                        viewModel.updateSettings { it.copy(navBarTransparency = next) }
+                                    },
+                                    navBarBlurDp = currentSettings.navBarBlurDp,
+                                    onNavBarBlurDpChange = { next ->
+                                        viewModel.updateSettings { it.copy(navBarBlurDp = next) }
+                                    },
+                                    navBarActiveTabBlurDp = currentSettings.navBarActiveTabBlurDp,
+                                    onNavBarActiveTabBlurDpChange = { next ->
+                                        viewModel.updateSettings { it.copy(navBarActiveTabBlurDp = next) }
+                                    },
+                                    navBarActiveTabIntensity = currentSettings.navBarActiveTabIntensity,
+                                    onNavBarActiveTabIntensityChange = { next ->
+                                        viewModel.updateSettings { it.copy(navBarActiveTabIntensity = next) }
+                                    },
+                                    edgeEffectEnabled = currentSettings.edgeEffectEnabled,
+                                    onEdgeEffectEnabledChange = { next ->
+                                        viewModel.updateSettings { it.copy(edgeEffectEnabled = next) }
+                                    },
+                                    iconStyle = currentSettings.iconStyle,
+                                    onIconStyleChange = { next ->
+                                        viewModel.updateSettings { it.copy(iconStyle = next) }
+                                    },
+                                    highQualityJavPhotoset = currentSettings.highQualityJavPhotoset,
+                                    onHighQualityJavPhotosetChange = { next ->
+                                        viewModel.updateSettings { it.copy(highQualityJavPhotoset = next) }
+                                    },
+                                    showKanimeCatalogIcons = currentSettings.showKanimeCatalogIcons,
+                                    onShowKanimeCatalogIconsChange = { next ->
+                                        viewModel.updateSettings { it.copy(showKanimeCatalogIcons = next) }
+                                    },
+                                    showSavedPerformerHeartBadge = currentSettings.showSavedPerformerHeartBadge,
+                                    onShowSavedPerformerHeartBadgeChange = { next ->
+                                        viewModel.updateSettings { it.copy(showSavedPerformerHeartBadge = next) }
+                                    },
+                                    showHeaderIconCircles = currentSettings.showHeaderIconCircles,
+                                    onShowHeaderIconCirclesChange = { next ->
+                                        viewModel.updateSettings { it.copy(showHeaderIconCircles = next) }
+                                    },
+                                    animationDurationMs = currentSettings.animationDurationMs,
+                                    onAnimationDurationMsChange = { next ->
+                                        val clamped = com.example.ui.components.AppMotion.clampDurationMs(next)
+                                        com.example.ui.components.AppMotion.updateDurationMs(clamped)
+                                        viewModel.updateSettings { it.copy(animationDurationMs = clamped) }
+                                    }
+                                )
                         }
                     }
                     SettingsSection.CAPTIONS -> {
@@ -483,20 +403,20 @@ fun SettingsScreen(
                                     .widthIn(max = 600.dp)
                                     .padding(horizontal = SettingsTokens.PageGutter),
                                 enableSubtitleCat = currentSettings.enableSubtitleCat,
-                                onEnableSubtitleCatChange = {
-                                    viewModel.updateSettings(currentSettings.copy(enableSubtitleCat = it))
+                                onEnableSubtitleCatChange = { next ->
+                                    viewModel.updateSettings { it.copy(enableSubtitleCat = next) }
                                 },
                                 preferredCaptionLang = currentSettings.preferredCaptionLang,
-                                onPreferredCaptionLangChange = {
-                                    viewModel.updateSettings(currentSettings.copy(preferredCaptionLang = it))
+                                onPreferredCaptionLangChange = { next ->
+                                    viewModel.updateSettings { it.copy(preferredCaptionLang = next) }
                                 },
                                 translateDescriptions = currentSettings.translateDescriptions,
-                                onTranslateDescriptionsChange = {
-                                    viewModel.updateSettings(currentSettings.copy(translateDescriptions = it))
+                                onTranslateDescriptionsChange = { next ->
+                                    viewModel.updateSettings { it.copy(translateDescriptions = next) }
                                 },
                                 descriptionTargetLang = currentSettings.descriptionTargetLang,
-                                onDescriptionTargetLangChange = {
-                                    viewModel.updateSettings(currentSettings.copy(descriptionTargetLang = it))
+                                onDescriptionTargetLangChange = { next ->
+                                    viewModel.updateSettings { it.copy(descriptionTargetLang = next) }
                                 }
                             )
                         }
@@ -519,8 +439,8 @@ fun SettingsScreen(
                                     .widthIn(max = 600.dp)
                                     .padding(horizontal = SettingsTokens.PageGutter),
                                 betaTestPrivacy = currentSettings.betaTestPrivacy,
-                                onBetaTestPrivacyChange = {
-                                    viewModel.updateSettings(currentSettings.copy(betaTestPrivacy = it))
+                                onBetaTestPrivacyChange = { next ->
+                                    viewModel.updateSettings { it.copy(betaTestPrivacy = next) }
                                 },
                                 isPasscodeEnabled = currentSettings.isPasscodeEnabled,
                                 passcodeHash = currentSettings.passcodeHash,
@@ -531,27 +451,30 @@ fun SettingsScreen(
                         }
                     }
                     SettingsSection.NOTIFICATIONS -> {
-                        val allActors by viewModel.allActors.collectAsStateWithLifecycle()
-                        val allStudios by viewModel.allStudios.collectAsStateWithLifecycle()
+                        val monitoredActorsCount by remember(viewModel) {
+                            viewModel.allActors.map { it.size }.distinctUntilChanged()
+                        }.collectAsStateWithLifecycle(initialValue = viewModel.allActors.value.size)
+                        val monitoredStudiosCount by remember(viewModel) {
+                            viewModel.allStudios.map { it.size }.distinctUntilChanged()
+                        }.collectAsStateWithLifecycle(initialValue = viewModel.allStudios.value.size)
                         val customPornhubCatalogues by viewModel.customPornhubCatalogues.collectAsStateWithLifecycle()
                         val customXhamsterCatalogues by viewModel.customXhamsterCatalogues.collectAsStateWithLifecycle()
                         val deletedCatalogIds by viewModel.deletedCatalogIds.collectAsStateWithLifecycle()
-                        val savedOnlyhavenCreators by viewModel.savedOnlyhavenCreators.collectAsStateWithLifecycle()
+                        val savedOnlyhavenCreatorsCount by remember(viewModel) {
+                            viewModel.savedOnlyhavenCreators.map { it.size }.distinctUntilChanged()
+                        }.collectAsStateWithLifecycle(initialValue = viewModel.savedOnlyhavenCreators.value.size)
                         val isSendingTestNotification by viewModel.isSendingTestNotification.collectAsStateWithLifecycle()
                         val backgroundSyncState by viewModel.backgroundSyncState.collectAsStateWithLifecycle()
 
-                        val isSexMexDeleted = remember(deletedCatalogIds) {
-                            deletedCatalogIds.any {
-                                it.equals(
-                                    com.example.notifications.NotificationSyncEngine.SEXMEX_CATALOG_ID,
-                                    ignoreCase = true
-                                )
+                        val deletedLower = remember(deletedCatalogIds) {
+                            deletedCatalogIds.mapTo(HashSet(deletedCatalogIds.size)) {
+                                it.trim().lowercase(java.util.Locale.US)
                             }
                         }
-                        val pornhubNotificationItems = remember(customPornhubCatalogues, deletedCatalogIds) {
-                            val deletedLower = deletedCatalogIds
-                                .map { it.trim().lowercase(java.util.Locale.US) }
-                                .toSet()
+                        val isSexMexDeleted = remember(deletedLower) {
+                            com.example.notifications.NotificationSyncEngine.SEXMEX_CATALOG_ID.lowercase(java.util.Locale.US) in deletedLower
+                        }
+                        val pornhubNotificationItems = remember(customPornhubCatalogues, deletedLower) {
                             customPornhubCatalogues
                                 .filter { it.id.trim().lowercase(java.util.Locale.US) !in deletedLower }
                                 .map { cat ->
@@ -563,10 +486,7 @@ fun SettingsScreen(
                                     )
                                 }
                         }
-                        val xhamsterNotificationItems = remember(customXhamsterCatalogues, deletedCatalogIds) {
-                            val deletedLower = deletedCatalogIds
-                                .map { it.trim().lowercase(java.util.Locale.US) }
-                                .toSet()
+                        val xhamsterNotificationItems = remember(customXhamsterCatalogues, deletedLower) {
                             customXhamsterCatalogues
                                 .filter { it.id.trim().lowercase(java.util.Locale.US) !in deletedLower }
                                 .map { cat ->
@@ -630,11 +550,14 @@ fun SettingsScreen(
                         }
 
                         LaunchedEffect(Unit) {
-                            // Defer system IPC / WorkManager scheduling until after the 380ms slide-in settles
+                            // Defer system IPC / WorkManager scheduling until after the transition settles
+                            // and ensure channel/WorkManager setup runs at most once per app session.
                             delay(AppMotion.DefaultDurationMs.toLong())
                             val (perm, batteryIgnored) = withContext(Dispatchers.IO) {
-                                com.example.data.util.SceneNotificationHelper.ensureChannelCreated(context)
-                                com.example.notifications.NotificationSyncScheduler.ensurePeriodicSyncScheduled(context)
+                                if (hasVerifiedNotificationInfraThisSession.compareAndSet(false, true)) {
+                                    com.example.data.util.SceneNotificationHelper.ensureChannelCreated(context)
+                                    com.example.notifications.NotificationSyncScheduler.ensurePeriodicSyncScheduled(context)
+                                }
                                 com.example.data.util.SceneNotificationHelper.hasNotificationPermission(context) to
                                     viewModel.isBatteryOptimizationIgnored()
                             }
@@ -660,8 +583,8 @@ fun SettingsScreen(
                                 hasPermission = hasNotificationPermission,
                                 isSendingTest = isSendingTestNotification,
                                 statusMessage = notificationStatusMessage,
-                                monitoredActorsCount = allActors.size,
-                                monitoredStudiosCount = allStudios.size,
+                                monitoredActorsCount = monitoredActorsCount,
+                                monitoredStudiosCount = monitoredStudiosCount,
                                 sexMexNotificationsEnabled = backgroundSyncState.sexMexNotificationsEnabled,
                                 isSexMexDeleted = isSexMexDeleted,
                                 pornhubNotificationsEnabled = backgroundSyncState.pornhubNotificationsEnabled,
@@ -671,7 +594,7 @@ fun SettingsScreen(
                                 xhamsterCatalogues = xhamsterNotificationItems,
                                 enabledXhamsterCatalogueIds = backgroundSyncState.enabledXhamsterCatalogueIds,
                                 onlyhavenNotificationsEnabled = backgroundSyncState.onlyhavenNotificationsEnabled,
-                                savedOnlyhavenCreatorsCount = savedOnlyhavenCreators.size,
+                                savedOnlyhavenCreatorsCount = savedOnlyhavenCreatorsCount,
                                 smartPowerGuardEnabled = backgroundSyncState.smartPowerGuardEnabled,
                                 isBatteryOptimizationIgnored = isBatteryOptimizationIgnored,
                                 onRequestPermission = {
@@ -742,84 +665,16 @@ fun SettingsScreen(
                             scrollKey = "settings_scroll_${section.name}",
                             viewModel = viewModel
                         )
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .imePadding()
-                                .verticalScroll(scrollState)
-                                .padding(top = contentTopPadding, bottom = subSectionBottomPadding)
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .widthIn(max = 600.dp)
-                                    .padding(horizontal = SettingsTokens.PageGutter),
-                                verticalArrangement = Arrangement.spacedBy(SettingsTokens.GroupSpacing)
-                            ) {
-                                IntegrationsDropdownDebridSection(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    realDebridKey = rdKey,
-                                    onRealDebridKeyChange = {
-                                        rdKey = com.example.network.debrid.RealDebridProvider.sanitizeApiKey(it)
-                                    },
-                                    torboxKey = torboxKey,
-                                    onTorboxKeyChange = {
-                                        torboxKey = com.example.network.debrid.RealDebridProvider.sanitizeApiKey(it)
-                                    },
-                                    debridOrder = currentSettings.debridOrder,
-                                    onDebridOrderChange = {
-                                        viewModel.updateSettings(currentSettings.copy(debridOrder = it))
-                                    }
-                                )
-
-                                Column {
-                                    SettingsSectionHeader(text = "Metadata")
-                                    GroupedCard {
-                                        SettingsApiKeyField(
-                                            label = "StashDB API Key",
-                                            value = stashDbKey,
-                                            onValueChange = { stashDbKey = it },
-                                            placeholder = "Paste StashDB API token here...",
-                                            helperText = "Get API key from stashdb.org profile",
-                                            isVisible = showStashDbKey,
-                                            onToggleVisibility = { showStashDbKey = !showStashDbKey },
-                                            testTag = "stashdb_api_key_input",
-                                            colors = settingsColors
-                                        )
-                                        SettingsDivider()
-                                        SettingsApiKeyField(
-                                            label = "JAVStash.org API Key",
-                                            value = javstashKey,
-                                            onValueChange = { javstashKey = it },
-                                            placeholder = "Paste JAVStash.org API token here...",
-                                            helperText = "Get API key from javstash.org profile",
-                                            isVisible = showJavstashKey,
-                                            onToggleVisibility = { showJavstashKey = !showJavstashKey },
-                                            testTag = "javstash_api_key_input",
-                                            colors = settingsColors
-                                        )
-                                    }
-                                }
-
-                                Column {
-                                    SettingsSectionHeader(text = "AI Subtitle Translation")
-                                    GroupedCard {
-                                        SettingsApiKeyField(
-                                            label = "Gemini API Key",
-                                            value = geminiKey,
-                                            onValueChange = { geminiKey = it },
-                                            placeholder = "Paste Gemini API key here...",
-                                            helperText = "Used to translate Kanime English subtitles into Arabic (Google AI Studio)",
-                                            isVisible = showGeminiKey,
-                                            onToggleVisibility = { showGeminiKey = !showGeminiKey },
-                                            testTag = "gemini_api_key_input",
-                                            colors = settingsColors
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        SettingsIntegrationsContent(
+                            currentSettings = currentSettings,
+                            latestSettings = latestSettings,
+                            scrollState = scrollState,
+                            contentTopPadding = contentTopPadding,
+                            contentBottomPadding = subSectionBottomPadding,
+                            settingsColors = settingsColors,
+                            onRegisterFlush = { flushFn -> flushIntegrationsRef.value = flushFn },
+                            onUpdateSettings = { transform -> viewModel.updateSettings(transform) }
+                        )
                     }
                     SettingsSection.FILTER -> {
                         val scrollState = rememberRestorableScrollState(
@@ -839,16 +694,16 @@ fun SettingsScreen(
                                     .widthIn(max = 600.dp)
                                     .padding(horizontal = SettingsTokens.PageGutter),
                                 enableStudioFilter = currentSettings.enableStudioFilter,
-                                onEnableStudioFilterChange = {
-                                    viewModel.updateSettings(currentSettings.copy(enableStudioFilter = it))
+                                onEnableStudioFilterChange = { next ->
+                                    viewModel.updateSettings { it.copy(enableStudioFilter = next) }
                                 },
                                 blockMalePerformers = currentSettings.blockMalePerformers,
-                                onBlockMalePerformersChange = {
-                                    viewModel.updateSettings(currentSettings.copy(blockMalePerformers = it))
+                                onBlockMalePerformersChange = { next ->
+                                    viewModel.updateSettings { it.copy(blockMalePerformers = next) }
                                 },
                                 hideStashCompilations = currentSettings.hideStashCompilations,
-                                onHideStashCompilationsChange = {
-                                    viewModel.updateSettings(currentSettings.copy(hideStashCompilations = it))
+                                onHideStashCompilationsChange = { next ->
+                                    viewModel.updateSettings { it.copy(hideStashCompilations = next) }
                                 },
                                 blockedStudioNames = currentSettings.blockedStudioNames,
                                 onBlockStudio = { name -> viewModel.blockStudio(null, name) },
@@ -877,6 +732,8 @@ fun SettingsScreen(
                                     .padding(horizontal = SettingsTokens.PageGutter),
                                 onExportJson = { viewModel.exportDataJson() },
                                 onImportJson = { jsonStr -> viewModel.importJsonData(jsonStr) },
+                                onExportBytes = { viewModel.exportDataBytes() },
+                                onImportBytes = { bytes -> viewModel.importBackupBytes(bytes) },
                                 supabaseSyncState = supabaseSyncState,
                                 onSupabaseSignIn = { identifier, pwd -> viewModel.supabaseSignIn(identifier, pwd) },
                                 onSupabaseSignUp = { username, email, pwd -> viewModel.supabaseSignUp(username, email, pwd) },
@@ -919,6 +776,7 @@ fun SettingsScreen(
                         }
                     }
                     SettingsSection.SAMPLE_DATA -> {
+                        val isProcessingSampleData by viewModel.isProcessingSampleData.collectAsStateWithLifecycle()
                         val scrollState = rememberRestorableScrollState(
                             scrollKey = "settings_scroll_${section.name}",
                             viewModel = viewModel
@@ -937,6 +795,7 @@ fun SettingsScreen(
                                     .padding(horizontal = SettingsTokens.PageGutter),
                                 sampleDataStatus = sampleDataStatus,
                                 accentColor = accent,
+                                isProcessing = isProcessingSampleData,
                                 onLoadSample = {
                                     viewModel.importSampleDataset { count ->
                                         sampleDataStatus = "Loaded $count sample scenes successfully!"
@@ -974,6 +833,191 @@ fun SettingsScreen(
                 colors = settingsColors,
                 modifier = Modifier.align(Alignment.TopCenter)
             )
+        }
+    }
+}
+
+@Composable
+private fun SettingsIntegrationsContent(
+    currentSettings: SettingsEntity,
+    latestSettings: SettingsEntity,
+    scrollState: androidx.compose.foundation.ScrollState,
+    contentTopPadding: androidx.compose.ui.unit.Dp,
+    contentBottomPadding: androidx.compose.ui.unit.Dp,
+    settingsColors: SettingsColors,
+    onRegisterFlush: ((() -> Unit)?) -> Unit,
+    onUpdateSettings: ((SettingsEntity) -> SettingsEntity) -> Unit
+) {
+    var torboxKey by remember { mutableStateOf(currentSettings.torboxApiKey) }
+    var lastPersistedTorboxKey by remember { mutableStateOf(currentSettings.torboxApiKey) }
+    var rdKey by remember { mutableStateOf(currentSettings.realDebridApiKey) }
+    var lastPersistedRdKey by remember { mutableStateOf(currentSettings.realDebridApiKey) }
+    var stashDbKey by remember { mutableStateOf(currentSettings.stashDbApiKey) }
+    var lastPersistedStashDbKey by remember { mutableStateOf(currentSettings.stashDbApiKey) }
+    var showStashDbKey by remember { mutableStateOf(false) }
+    var javstashKey by remember { mutableStateOf(currentSettings.javstashApiKey) }
+    var lastPersistedJavstashKey by remember { mutableStateOf(currentSettings.javstashApiKey) }
+    var showJavstashKey by remember { mutableStateOf(false) }
+    var geminiKey by remember { mutableStateOf(currentSettings.geminiApiKey) }
+    var lastPersistedGeminiKey by remember { mutableStateOf(currentSettings.geminiApiKey) }
+    var showGeminiKey by remember { mutableStateOf(false) }
+
+    // Synchronize local fields only when persisted values change externally (e.g. Cloud Restore / Import)
+    LaunchedEffect(currentSettings.torboxApiKey) {
+        if (currentSettings.torboxApiKey != lastPersistedTorboxKey) {
+            torboxKey = currentSettings.torboxApiKey
+            lastPersistedTorboxKey = currentSettings.torboxApiKey
+        }
+    }
+    LaunchedEffect(currentSettings.realDebridApiKey) {
+        if (currentSettings.realDebridApiKey != lastPersistedRdKey) {
+            rdKey = currentSettings.realDebridApiKey
+            lastPersistedRdKey = currentSettings.realDebridApiKey
+        }
+    }
+    LaunchedEffect(currentSettings.stashDbApiKey) {
+        if (currentSettings.stashDbApiKey != lastPersistedStashDbKey) {
+            stashDbKey = currentSettings.stashDbApiKey
+            lastPersistedStashDbKey = currentSettings.stashDbApiKey
+        }
+    }
+    LaunchedEffect(currentSettings.javstashApiKey) {
+        if (currentSettings.javstashApiKey != lastPersistedJavstashKey) {
+            javstashKey = currentSettings.javstashApiKey
+            lastPersistedJavstashKey = currentSettings.javstashApiKey
+        }
+    }
+    LaunchedEffect(currentSettings.geminiApiKey) {
+        if (currentSettings.geminiApiKey != lastPersistedGeminiKey) {
+            geminiKey = currentSettings.geminiApiKey
+            lastPersistedGeminiKey = currentSettings.geminiApiKey
+        }
+    }
+
+    val flushPendingApiKeyEdits by rememberUpdatedState(newValue = {
+        val sanitizedRd = com.example.network.debrid.RealDebridProvider.sanitizeApiKey(rdKey)
+        val sanitizedTorbox = com.example.network.debrid.RealDebridProvider.sanitizeApiKey(torboxKey)
+        val trimmedStash = stashDbKey.trim()
+        val trimmedJav = javstashKey.trim()
+        val trimmedGemini = geminiKey.trim()
+        val base = latestSettings
+        if (sanitizedRd != base.realDebridApiKey ||
+            sanitizedTorbox != base.torboxApiKey ||
+            trimmedStash != base.stashDbApiKey ||
+            trimmedJav != base.javstashApiKey ||
+            trimmedGemini != base.geminiApiKey
+        ) {
+            lastPersistedRdKey = sanitizedRd
+            lastPersistedTorboxKey = sanitizedTorbox
+            lastPersistedStashDbKey = trimmedStash
+            lastPersistedJavstashKey = trimmedJav
+            lastPersistedGeminiKey = trimmedGemini
+            onUpdateSettings { latest ->
+                latest.copy(
+                    realDebridApiKey = sanitizedRd,
+                    torboxApiKey = sanitizedTorbox,
+                    stashDbApiKey = trimmedStash,
+                    javstashApiKey = trimmedJav,
+                    geminiApiKey = trimmedGemini
+                )
+            }
+        }
+    })
+
+    DisposableEffect(Unit) {
+        onRegisterFlush { flushPendingApiKeyEdits() }
+        onDispose {
+            flushPendingApiKeyEdits()
+            onRegisterFlush(null)
+        }
+    }
+
+    val hasPendingKeyEdits = rdKey != lastPersistedRdKey ||
+        torboxKey != lastPersistedTorboxKey ||
+        stashDbKey != lastPersistedStashDbKey ||
+        javstashKey != lastPersistedJavstashKey ||
+        geminiKey != lastPersistedGeminiKey
+
+    // Debounce persistence only when the user has actually edited a key
+    LaunchedEffect(hasPendingKeyEdits, rdKey, torboxKey, stashDbKey, javstashKey, geminiKey) {
+        if (!hasPendingKeyEdits) return@LaunchedEffect
+        delay(250L)
+        flushPendingApiKeyEdits()
+    }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .verticalScroll(scrollState)
+            .padding(top = contentTopPadding, bottom = contentBottomPadding)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 600.dp)
+                .padding(horizontal = SettingsTokens.PageGutter),
+            verticalArrangement = Arrangement.spacedBy(SettingsTokens.GroupSpacing)
+        ) {
+            IntegrationsDropdownDebridSection(
+                modifier = Modifier.fillMaxWidth(),
+                realDebridKey = rdKey,
+                onRealDebridKeyChange = { rdKey = it },
+                torboxKey = torboxKey,
+                onTorboxKeyChange = { torboxKey = it },
+                debridOrder = currentSettings.debridOrder,
+                onDebridOrderChange = { nextOrder ->
+                    flushPendingApiKeyEdits()
+                    onUpdateSettings { it.copy(debridOrder = nextOrder) }
+                }
+            )
+
+            Column {
+                SettingsSectionHeader(text = "Metadata")
+                GroupedCard {
+                    SettingsApiKeyField(
+                        label = "StashDB API Key",
+                        value = stashDbKey,
+                        onValueChange = { stashDbKey = it },
+                        placeholder = "Paste StashDB API token here...",
+                        helperText = "Get API key from stashdb.org profile",
+                        isVisible = showStashDbKey,
+                        onToggleVisibility = { showStashDbKey = !showStashDbKey },
+                        testTag = "stashdb_api_key_input",
+                        colors = settingsColors
+                    )
+                    SettingsDivider()
+                    SettingsApiKeyField(
+                        label = "JAVStash.org API Key",
+                        value = javstashKey,
+                        onValueChange = { javstashKey = it },
+                        placeholder = "Paste JAVStash.org API token here...",
+                        helperText = "Get API key from javstash.org profile",
+                        isVisible = showJavstashKey,
+                        onToggleVisibility = { showJavstashKey = !showJavstashKey },
+                        testTag = "javstash_api_key_input",
+                        colors = settingsColors
+                    )
+                }
+            }
+
+            Column {
+                SettingsSectionHeader(text = "AI Subtitle Translation")
+                GroupedCard {
+                    SettingsApiKeyField(
+                        label = "Gemini API Key",
+                        value = geminiKey,
+                        onValueChange = { geminiKey = it },
+                        placeholder = "Paste Gemini API key here...",
+                        helperText = "Used to translate Kanime English subtitles into Arabic (Google AI Studio)",
+                        isVisible = showGeminiKey,
+                        onToggleVisibility = { showGeminiKey = !showGeminiKey },
+                        testTag = "gemini_api_key_input",
+                        colors = settingsColors
+                    )
+                }
+            }
         }
     }
 }

@@ -182,6 +182,18 @@ create table if not exists public.user_vault_history (
 create index if not exists idx_user_vault_history_user_created
   on public.user_vault_history(user_id, created_at desc);
 
+-- Deduplicate any legacy duplicate snapshots sharing (user_id, payload_hash) before enforcing unique index
+delete from public.user_vault_history a
+using public.user_vault_history b
+where a.user_id = b.user_id
+  and a.payload_hash <> ''
+  and a.payload_hash = b.payload_hash
+  and a.ctid < b.ctid;
+
+create unique index if not exists idx_user_vault_history_user_hash
+  on public.user_vault_history(user_id, payload_hash)
+  where payload_hash <> '';
+
 alter table public.user_vault_history enable row level security;
 
 drop policy if exists "vault_history_owner_select" on public.user_vault_history;
@@ -196,23 +208,31 @@ create policy "vault_history_owner_insert"
   for insert
   with check (auth.uid() = user_id);
 
--- 3. Automatic Server-Side Archive Trigger Before Every Overwrite
+-- 3. Automatic Server-Side Archive Trigger Before Every Overwrite (deduplicated + pinned search_path)
 create or replace function public.archive_user_vault_before_update()
 returns trigger
 language plpgsql
 security definer
+set search_path = public, pg_catalog
 as $$
 begin
   if old.payload is not null
      and length(trim(old.payload)) > 0
      and old.compressed_bytes > 0
      and old.payload_hash is distinct from new.payload_hash then
-    insert into public.user_vault_history (
-      user_id, payload, payload_hash, compressed_bytes, items_count, reason, created_at
-    ) values (
-      old.user_id, old.payload, old.payload_hash, old.compressed_bytes, old.items_count,
-      'SERVER_PRE_UPDATE', coalesce(old.updated_at, now())
-    );
+    if coalesce(old.payload_hash, '') = '' or not exists (
+      select 1 from public.user_vault_history h
+      where h.user_id = old.user_id
+        and h.payload_hash = old.payload_hash
+    ) then
+      insert into public.user_vault_history (
+        user_id, payload, payload_hash, compressed_bytes, items_count, reason, created_at
+      ) values (
+        old.user_id, old.payload, old.payload_hash, old.compressed_bytes, old.items_count,
+        'SERVER_PRE_UPDATE', coalesce(old.updated_at, now())
+      )
+      on conflict do nothing;
+    end if;
 
     -- Retain newest 15 snapshots per user
     delete from public.user_vault_history
@@ -1338,58 +1358,173 @@ create trigger trg_archive_user_vault_before_update
                 .build()
 
             NetworkClient.okHttpClient.newCall(req).execute().use { resp ->
-                resp.isSuccessful
+                // HTTP 409 means identical (user_id, payload_hash) already archived — treat as idempotent success
+                resp.isSuccessful || resp.code == 409
             }
         }.getOrDefault(false)
     }
 
+    /**
+     * Two-phase differential snapshot fetch:
+     * 1. Queries lightweight metadata headers ONLY (~150 B/row, zero payload blobs).
+     * 2. Downloads full `payload` ONLY for snapshots whose `payload_hash` is missing from [knownLocalHashes].
+     */
     private fun fetchHistoryTableSnapshotsInternal(
         baseUrl: String,
         apiKey: String,
         accessToken: String,
-        userId: String
+        userId: String,
+        knownLocalHashes: Set<String> = emptySet()
     ): Pair<Boolean, List<SupabaseRemoteSnapshot>> {
         if (userId.isBlank()) return false to emptyList()
         return runCatching {
             val encodedUid = URLEncoder.encode(userId.trim(), "UTF-8")
-            val url =
-                "$baseUrl/rest/v1/user_vault_history?user_id=eq.$encodedUid&select=id,payload,payload_hash,compressed_bytes,items_count,links_count,actors_count,studios_count,saved_scenes_count,history_count,created_at&order=created_at.desc&limit=$MAX_HISTORY_TABLE_SNAPSHOTS"
-            val req = Request.Builder()
-                .url(url)
-                .applySupabaseHeaders(apiKey = apiKey, accessToken = accessToken)
+            val metaUrl =
+                "$baseUrl/rest/v1/user_vault_history?user_id=eq.$encodedUid&select=id,payload_hash,compressed_bytes,items_count,links_count,actors_count,studios_count,saved_scenes_count,history_count,created_at&order=created_at.desc&limit=$MAX_HISTORY_TABLE_SNAPSHOTS"
+            val metaReq = Request.Builder()
+                .url(metaUrl)
+                .applySupabaseHeaders(apiKey = keyOrDefault(apiKey), accessToken = accessToken)
                 .get()
                 .build()
 
-            NetworkClient.okHttpClient.newCall(req).execute().use { resp ->
+            data class SnapshotHeader(
+                val id: String,
+                val createdAtMs: Long,
+                val payloadHash: String,
+                val compressedBytes: Int,
+                val itemsCount: Int,
+                val linksCount: Int,
+                val actorsCount: Int,
+                val studiosCount: Int,
+                val savedScenesCount: Int,
+                val historyCount: Int
+            )
+
+            val headers = ArrayList<SnapshotHeader>()
+            NetworkClient.okHttpClient.newCall(metaReq).execute().use { resp ->
                 val body = resp.body?.string().orEmpty().trim()
                 if (!resp.isSuccessful || !body.startsWith("[")) {
                     return@runCatching false to emptyList()
                 }
                 val arr = JSONArray(body)
-                val list = ArrayList<SupabaseRemoteSnapshot>(arr.length())
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val payload = obj.optString("payload").trim()
-                    if (payload.isEmpty()) continue
-                    list.add(
-                        SupabaseRemoteSnapshot(
-                            id = obj.optString("id").ifBlank { "hist_${i}_${obj.optString("payload_hash").take(8)}" },
+                    val id = obj.optString("id").trim()
+                    if (id.isEmpty()) continue
+                    headers.add(
+                        SnapshotHeader(
+                            id = id,
                             createdAtMs = parseIsoTimestamp(obj.optString("created_at")),
-                            payloadHash = obj.optString("payload_hash"),
-                            compressedBytes = obj.optInt("compressed_bytes", payload.toByteArray(Charsets.UTF_8).size),
+                            payloadHash = obj.optString("payload_hash").trim(),
+                            compressedBytes = obj.optInt("compressed_bytes", 0),
                             itemsCount = obj.optInt("items_count", 0),
                             linksCount = obj.optInt("links_count", 0),
                             actorsCount = obj.optInt("actors_count", 0),
                             studiosCount = obj.optInt("studios_count", 0),
                             savedScenesCount = obj.optInt("saved_scenes_count", 0),
-                            historyCount = obj.optInt("history_count", 0),
-                            payload = payload
+                            historyCount = obj.optInt("history_count", 0)
                         )
                     )
                 }
-                true to list.sortedByDescending { it.createdAtMs }
             }
+
+            if (headers.isEmpty()) return@runCatching true to emptyList()
+
+            val missingIds = headers
+                .filter { h -> h.payloadHash.isBlank() || h.payloadHash !in knownLocalHashes }
+                .map { it.id }
+
+            if (missingIds.isEmpty()) {
+                return@runCatching true to emptyList()
+            }
+
+            val payloadById = HashMap<String, String>(missingIds.size)
+            val inFilter = missingIds.joinToString(",") { URLEncoder.encode(it, "UTF-8") }
+            val payloadUrl =
+                "$baseUrl/rest/v1/user_vault_history?user_id=eq.$encodedUid&id=in.($inFilter)&select=id,payload"
+            val payloadReq = Request.Builder()
+                .url(payloadUrl)
+                .applySupabaseHeaders(apiKey = keyOrDefault(apiKey), accessToken = accessToken)
+                .get()
+                .build()
+
+            NetworkClient.okHttpClient.newCall(payloadReq).execute().use { resp ->
+                val body = resp.body?.string().orEmpty().trim()
+                if (resp.isSuccessful && body.startsWith("[")) {
+                    val arr = JSONArray(body)
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val id = obj.optString("id").trim()
+                        val payload = obj.optString("payload").trim()
+                        if (id.isNotEmpty() && payload.isNotEmpty()) {
+                            payloadById[id] = payload
+                        }
+                    }
+                }
+            }
+
+            val list = ArrayList<SupabaseRemoteSnapshot>(missingIds.size)
+            for (h in headers) {
+                val payload = payloadById[h.id] ?: continue
+                list.add(
+                    SupabaseRemoteSnapshot(
+                        id = h.id,
+                        createdAtMs = h.createdAtMs,
+                        payloadHash = h.payloadHash,
+                        compressedBytes = h.compressedBytes.takeIf { it > 0 } ?: payload.toByteArray(Charsets.UTF_8).size,
+                        itemsCount = h.itemsCount,
+                        linksCount = h.linksCount,
+                        actorsCount = h.actorsCount,
+                        studiosCount = h.studiosCount,
+                        savedScenesCount = h.savedScenesCount,
+                        historyCount = h.historyCount,
+                        payload = payload
+                    )
+                )
+            }
+            true to list.sortedByDescending { it.createdAtMs }
         }.getOrDefault(false to emptyList())
+    }
+
+    private fun keyOrDefault(apiKey: String): String = normalizeApiKey(apiKey)
+
+    private fun fetchCurrentTablePayloadOnly(
+        baseUrl: String,
+        apiKey: String,
+        accessToken: String,
+        userId: String
+    ): SupabaseDownloadOutcome? {
+        if (userId.isBlank()) return null
+        return runCatching {
+            val encodedUid = URLEncoder.encode(userId.trim(), "UTF-8")
+            val tableUrl =
+                "$baseUrl/rest/v1/user_vault_sync?user_id=eq.$encodedUid&select=payload,payload_hash,compressed_bytes,raw_bytes,items_count,updated_at&limit=1"
+            val req = Request.Builder()
+                .url(tableUrl)
+                .applySupabaseHeaders(apiKey = apiKey, accessToken = accessToken)
+                .get()
+                .build()
+            NetworkClient.okHttpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty().trim()
+                if (!resp.isSuccessful || !body.startsWith("[")) return@runCatching null
+                val arr = JSONArray(body)
+                if (arr.length() == 0) return@runCatching null
+                val row = arr.getJSONObject(0)
+                val payload = row.optString("payload").trim()
+                if (payload.isEmpty()) return@runCatching null
+                val compBytes = row.optInt("compressed_bytes", payload.toByteArray(Charsets.UTF_8).size)
+                SupabaseDownloadOutcome(
+                    payload = payload,
+                    payloadHash = row.optString("payload_hash"),
+                    compressedBytes = compBytes,
+                    rawBytes = row.optInt("raw_bytes", compBytes),
+                    itemsCount = row.optInt("items_count", 0),
+                    storageBackend = "table",
+                    updatedAtEpochMs = parseIsoTimestamp(row.optString("updated_at")),
+                    remoteSnapshots = emptyList()
+                )
+            }
+        }.getOrNull()
     }
 
     /**
@@ -1540,37 +1675,50 @@ create trigger trg_archive_user_vault_before_update
         projectUrl: String = DEFAULT_PROJECT_URL,
         apiKey: String = DEFAULT_PUBLISHABLE_KEY,
         accessToken: String,
-        userId: String = ""
+        userId: String = "",
+        knownLocalHashes: Set<String> = emptySet()
     ): Result<List<SupabaseRemoteSnapshot>> = withContext(Dispatchers.IO) {
         try {
             val baseUrl = normalizeBaseUrl(projectUrl)
             val key = normalizeApiKey(apiKey)
             val combined = LinkedHashMap<String, SupabaseRemoteSnapshot>()
 
-            // 1. Primary source: dedicated `public.user_vault_history` table (if created)
+            // 1. Primary source: dedicated `public.user_vault_history` table (differential header-first fetch)
+            var historyTableAvailable = false
             if (userId.isNotBlank()) {
-                val (_, tableSnaps) = fetchHistoryTableSnapshotsInternal(baseUrl, key, accessToken, userId)
+                val (tableOk, tableSnaps) = fetchHistoryTableSnapshotsInternal(
+                    baseUrl = baseUrl,
+                    apiKey = key,
+                    accessToken = accessToken,
+                    userId = userId,
+                    knownLocalHashes = knownLocalHashes
+                )
+                historyTableAvailable = tableOk
                 for (snap in tableSnaps) {
                     combined[snap.payloadHash.ifBlank { snap.id }] = snap
                 }
             }
 
-            // 2. Read-only legacy fallback: `user_metadata.vault_v3_snapshots`
-            val userReq = Request.Builder()
-                .url("$baseUrl/auth/v1/user")
-                .applySupabaseHeaders(apiKey = key, accessToken = accessToken)
-                .get()
-                .build()
-            NetworkClient.okHttpClient.newCall(userReq).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful && combined.isEmpty()) {
-                    return@withContext Result.failure(IllegalStateException(parseErrorMessage(body, resp.code)))
-                }
-                if (resp.isSuccessful && body.isNotBlank()) {
-                    val json = JSONObject(body)
-                    val meta = json.optJSONObject("user_metadata")
-                    for (snap in parseRemoteSnapshotsFromUserMeta(meta)) {
-                        combined.putIfAbsent(snap.payloadHash.ifBlank { snap.id }, snap)
+            // 2. Legacy fallback ONLY when `user_vault_history` table is unavailable (saves redundant `/auth/v1/user` call)
+            if (!historyTableAvailable) {
+                val userReq = Request.Builder()
+                    .url("$baseUrl/auth/v1/user")
+                    .applySupabaseHeaders(apiKey = key, accessToken = accessToken)
+                    .get()
+                    .build()
+                NetworkClient.okHttpClient.newCall(userReq).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful && combined.isEmpty()) {
+                        return@withContext Result.failure(IllegalStateException(parseErrorMessage(body, resp.code)))
+                    }
+                    if (resp.isSuccessful && body.isNotBlank()) {
+                        val json = JSONObject(body)
+                        val meta = json.optJSONObject("user_metadata")
+                        for (snap in parseRemoteSnapshotsFromUserMeta(meta)) {
+                            if (snap.payloadHash.isBlank() || snap.payloadHash !in knownLocalHashes) {
+                                combined.putIfAbsent(snap.payloadHash.ifBlank { snap.id }, snap)
+                            }
+                        }
                     }
                 }
             }
@@ -1680,33 +1828,44 @@ create trigger trg_archive_user_vault_before_update
                 existingMeta.compressedBytes > 0 &&
                 existingMeta.payloadHash != encoded.payloadHash
             ) {
-                val prevDownload = downloadVaultBackup(
-                    projectUrl = baseUrl,
-                    apiKey = key,
-                    accessToken = accessToken,
-                    userId = userId
-                ).getOrNull()
-                if (prevDownload != null && prevDownload.payload.isNotBlank()) {
-                    previousRemotePayload = prevDownload.payload
-                    previousRemoteHash = prevDownload.payloadHash.ifBlank { existingMeta.payloadHash }
-                    previousRemoteItemsCount = prevDownload.itemsCount.takeIf { it > 0 } ?: existingMeta.itemsCount
-                    previousRemoteUpdatedAtMs = prevDownload.updatedAtEpochMs.takeIf { it > 0L }
+                // Fetch ONLY the single previous current vault row (never download 15 history blobs during upload!)
+                val prevCurrent = if (existingMeta.storageBackend == "table") {
+                    fetchCurrentTablePayloadOnly(
+                        baseUrl = baseUrl,
+                        apiKey = key,
+                        accessToken = accessToken,
+                        userId = userId
+                    )
+                } else {
+                    downloadVaultBackup(
+                        projectUrl = baseUrl,
+                        apiKey = key,
+                        accessToken = accessToken,
+                        userId = userId,
+                        includeSnapshots = false
+                    ).getOrNull()
+                }
+                if (prevCurrent != null && prevCurrent.payload.isNotBlank()) {
+                    previousRemotePayload = prevCurrent.payload
+                    previousRemoteHash = prevCurrent.payloadHash.ifBlank { existingMeta.payloadHash }
+                    previousRemoteItemsCount = prevCurrent.itemsCount.takeIf { it > 0 } ?: existingMeta.itemsCount
+                    previousRemoteUpdatedAtMs = prevCurrent.updatedAtEpochMs.takeIf { it > 0L }
                         ?: existingMeta.updatedAtEpochMs.takeIf { it > 0L }
                         ?: (nowMs - 1000L)
 
-                    val decodedPrev = com.example.util.CloudBackupCodec.decode(prevDownload.payload).getOrNull()
+                    val decodedPrev = com.example.util.CloudBackupCodec.decode(prevCurrent.payload).getOrNull()
                     val newSnapshotEntry = SupabaseRemoteSnapshot(
                         id = "snap_${previousRemoteUpdatedAtMs}_${previousRemoteHash.take(8)}",
                         createdAtMs = previousRemoteUpdatedAtMs,
                         payloadHash = previousRemoteHash,
-                        compressedBytes = prevDownload.compressedBytes,
+                        compressedBytes = prevCurrent.compressedBytes,
                         itemsCount = previousRemoteItemsCount.takeIf { it > 0 } ?: (decodedPrev?.totalItemCount ?: 0),
                         linksCount = decodedPrev?.links?.size ?: 0,
                         actorsCount = decodedPrev?.actors?.size ?: 0,
                         studiosCount = decodedPrev?.studios?.size ?: 0,
                         savedScenesCount = decodedPrev?.savedCatalogScenes?.size ?: 0,
                         historyCount = decodedPrev?.historyScenes?.size ?: 0,
-                        payload = prevDownload.payload
+                        payload = prevCurrent.payload
                     )
                     val archived = archiveSnapshotToHistoryTable(
                         baseUrl = baseUrl,
@@ -1716,7 +1875,7 @@ create trigger trg_archive_user_vault_before_update
                         snapshot = newSnapshotEntry,
                         reason = "PRE_UPLOAD"
                     )
-                    cloudSnapshotsCount = if (archived) prevDownload.remoteSnapshots.size + 1 else prevDownload.remoteSnapshots.size
+                    cloudSnapshotsCount = if (archived) 1 else 0
                 }
             }
 
@@ -1851,15 +2010,27 @@ create trigger trg_archive_user_vault_before_update
         projectUrl: String = DEFAULT_PROJECT_URL,
         apiKey: String = DEFAULT_PUBLISHABLE_KEY,
         accessToken: String,
-        userId: String
+        userId: String,
+        knownLocalHashes: Set<String> = emptySet(),
+        includeSnapshots: Boolean = true
     ): Result<SupabaseDownloadOutcome> = withContext(Dispatchers.IO) {
         try {
             val baseUrl = normalizeBaseUrl(projectUrl)
             val key = normalizeApiKey(apiKey)
             val encodedUid = URLEncoder.encode(userId.trim(), "UTF-8")
 
-            // 1. Fetch server-side history snapshots (best-effort; optional table)
-            val (_, historyTableSnaps) = fetchHistoryTableSnapshotsInternal(baseUrl, key, accessToken, userId)
+            // 1. Fetch server-side history snapshots differentially (optional)
+            val historyTableSnaps = if (includeSnapshots) {
+                fetchHistoryTableSnapshotsInternal(
+                    baseUrl = baseUrl,
+                    apiKey = key,
+                    accessToken = accessToken,
+                    userId = userId,
+                    knownLocalHashes = knownLocalHashes
+                ).second
+            } else {
+                emptyList()
+            }
 
             // 2. Try `public.user_vault_sync` table first (strict error handling)
             val tableUrl =

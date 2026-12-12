@@ -9,6 +9,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,11 +50,32 @@ import com.example.ui.SupabaseSyncUiState
 import com.example.ui.theme.icons.AppIconRole
 import com.example.ui.theme.icons.appIcon
 import com.example.util.CloudBackupCodec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private object BackupDateFormats {
+    private val shortMonthTime = ThreadLocal.withInitial {
+        SimpleDateFormat("MMM d, HH:mm", Locale.US)
+    }
+    private val fullMonthTime = ThreadLocal.withInitial {
+        SimpleDateFormat("MMM d, yyyy • HH:mm", Locale.US)
+    }
+    private val fileStamp = ThreadLocal.withInitial {
+        SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+    }
+
+    fun formatShort(ms: Long): String = shortMonthTime.get()?.format(Date(ms)).orEmpty()
+    fun formatSnapshot(ms: Long): String = fullMonthTime.get()?.format(Date(ms)).orEmpty()
+    fun formatFileTimestamp(nowMs: Long = System.currentTimeMillis()): String =
+        fileStamp.get()?.format(Date(nowMs)).orEmpty()
+}
 
 /**
  * Account & Local Backup section built in the flat matte monochrome Settings design system:
@@ -64,6 +88,8 @@ import java.util.Locale
 fun DataBackupSection(
     onExportJson: suspend () -> String,
     onImportJson: suspend (String) -> Result<Int>,
+    onExportBytes: (suspend () -> ByteArray)? = null,
+    onImportBytes: (suspend (ByteArray) -> Result<Int>)? = null,
     supabaseSyncState: SupabaseSyncUiState = SupabaseSyncUiState(),
     onSupabaseSignIn: (String, String) -> Unit = { _, _ -> },
     onSupabaseSignUp: (String, String, String) -> Unit = { _, _, _ -> },
@@ -103,6 +129,7 @@ fun DataBackupSection(
     val clipboardManager = LocalClipboardManager.current
 
     var pendingExportData by remember { mutableStateOf("") }
+    var pendingExportBytes by remember { mutableStateOf<ByteArray?>(null) }
     var isExporting by remember { mutableStateOf(false) }
     var exportStatusMessage by remember { mutableStateOf<String?>(null) }
     var isExportError by remember { mutableStateOf(false) }
@@ -171,11 +198,6 @@ fun DataBackupSection(
         }
     }
 
-    LaunchedEffect(Unit) {
-        delay(AppMotion.DefaultDurationMs.toLong())
-        onRefreshBackupEstimate()
-    }
-
     LaunchedEffect(supabaseSyncState.pendingConfirmationEmail) {
         if (supabaseSyncState.pendingConfirmationEmail.isNotBlank() && emailInput.isBlank()) {
             emailInput = supabaseSyncState.pendingConfirmationEmail
@@ -221,11 +243,13 @@ fun DataBackupSection(
         isCheckingUsernameAvailability = true
         isUsernameAvailable = null
         delay(450L)
+        coroutineContext.ensureActive()
         val res = SupabaseSyncService.isUsernameAvailable(
             projectUrl = supabaseSyncState.projectUrl,
             apiKey = supabaseSyncState.publishableKey,
             username = clean
         )
+        coroutineContext.ensureActive()
         isCheckingUsernameAvailability = false
         isUsernameAvailable = res.getOrNull()
     }
@@ -240,35 +264,48 @@ fun DataBackupSection(
         }
     }
 
-    // SAF CreateDocument Launcher for Export
+    // SAF CreateDocument Launcher for Export (binary GZIP when available, JSON text fallback)
+    val exportMimeType = if (onExportBytes != null) "application/gzip" else "application/json"
     val exportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
+        contract = ActivityResultContracts.CreateDocument(exportMimeType)
     ) { uri ->
         if (uri == null) {
             pendingExportData = ""
+            pendingExportBytes = null
             isExporting = false
             return@rememberLauncherForActivityResult
         }
+        val cachedBytes = pendingExportBytes
+        val cachedJson = pendingExportData
         coroutineScope.launch {
             try {
-                val payloadToWrite = pendingExportData.ifEmpty { onExportJson() }
-                context.contentResolver.openOutputStream(uri)?.use { stream ->
-                    stream.write(payloadToWrite.toByteArray(Charsets.UTF_8))
-                } ?: throw IllegalStateException("Unable to open destination file")
-                val sizeText = CloudBackupCodec.formatByteSize(payloadToWrite.toByteArray(Charsets.UTF_8).size)
+                val bytesToWrite: ByteArray = if (onExportBytes != null) {
+                    cachedBytes ?: onExportBytes()
+                } else {
+                    cachedJson.ifEmpty { onExportJson() }.toByteArray(Charsets.UTF_8)
+                }
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(bytesToWrite)
+                    } ?: throw IllegalStateException("Unable to open destination file")
+                }
+                val sizeText = CloudBackupCodec.formatByteSize(bytesToWrite.size)
                 exportStatusMessage = "Backup exported successfully ($sizeText)"
                 isExportError = false
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 exportStatusMessage = "Export failed: ${e.localizedMessage ?: "Unknown error"}"
                 isExportError = true
             } finally {
                 pendingExportData = ""
+                pendingExportBytes = null
                 isExporting = false
             }
         }
     }
 
-    // SAF OpenDocument Launcher for Import
+    // SAF OpenDocument Launcher for Import (supports binary .gz as well as legacy JSON backups)
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -278,11 +315,17 @@ fun DataBackupSection(
         }
         coroutineScope.launch {
             try {
-                val jsonContent = context.contentResolver.openInputStream(uri)?.use { stream ->
-                    stream.bufferedReader(Charsets.UTF_8).readText()
+                val rawBytes = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        stream.readBytes()
+                    }
                 }
-                if (!jsonContent.isNullOrBlank()) {
-                    val result = onImportJson(jsonContent)
+                if (rawBytes != null && rawBytes.isNotEmpty()) {
+                    val result = if (onImportBytes != null) {
+                        onImportBytes(rawBytes)
+                    } else {
+                        onImportJson(rawBytes.toString(Charsets.UTF_8))
+                    }
                     if (result.isSuccess) {
                         val count = result.getOrDefault(0)
                         importStatusMessage = "Restored $count items & settings"
@@ -295,6 +338,8 @@ fun DataBackupSection(
                     importStatusMessage = "The selected backup file is empty"
                     isImportError = true
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 importStatusMessage = "Import failed: ${e.localizedMessage ?: "Unknown error"}"
                 isImportError = true
@@ -351,10 +396,12 @@ fun DataBackupSection(
     // =========================================================================
     val conflictPrompt = supabaseSyncState.pendingConflictPrompt
     if (conflictPrompt != null) {
-        val cloudDateText = if (conflictPrompt.remoteUpdatedAtMs > 0L) {
-            SimpleDateFormat("MMM d, HH:mm", Locale.US).format(Date(conflictPrompt.remoteUpdatedAtMs))
-        } else {
-            "Existing backup"
+        val cloudDateText = remember(conflictPrompt.remoteUpdatedAtMs) {
+            if (conflictPrompt.remoteUpdatedAtMs > 0L) {
+                BackupDateFormats.formatShort(conflictPrompt.remoteUpdatedAtMs)
+            } else {
+                "Existing backup"
+            }
         }
         val cloudSizeText = if (conflictPrompt.remoteCompressedBytes > 0) {
             CloudBackupCodec.formatByteSize(conflictPrompt.remoteCompressedBytes)
@@ -565,47 +612,55 @@ fun DataBackupSection(
                     )
                 }
 
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (snapshots.isEmpty()) {
-                        GroupedCard(colors = colors) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(18.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = appIcon(AppIconRole.HISTORY),
-                                    contentDescription = null,
-                                    tint = colors.textSecondary,
-                                    modifier = Modifier.size(26.dp)
-                                )
-                                Text(
-                                    text = "No snapshots saved yet",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = colors.textPrimary
-                                )
-                                Text(
-                                    text = "Automatic safety snapshots are created before uploads, restores, and smart merges.",
-                                    fontSize = 12.sp,
-                                    color = colors.textSecondary,
-                                    textAlign = TextAlign.Center
-                                )
-                            }
+                if (snapshots.isEmpty()) {
+                    GroupedCard(colors = colors) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = appIcon(AppIconRole.HISTORY),
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Text(
+                                text = "No snapshots saved yet",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary
+                            )
+                            Text(
+                                text = "Automatic safety snapshots are created before uploads, restores, and smart merges.",
+                                fontSize = 12.sp,
+                                color = colors.textSecondary,
+                                textAlign = TextAlign.Center
+                            )
                         }
-                    } else {
-                        snapshots.forEach { snap ->
-                            val snapDate = SimpleDateFormat("MMM d, yyyy • HH:mm", Locale.US)
-                                .format(Date(snap.createdAtMs))
-                            val snapSize = CloudBackupCodec.formatByteSize(snap.compressedBytes)
+                    }
+                } else {
+                    val snapshotsListState = rememberLazyListState()
+                    LazyColumn(
+                        state = snapshotsListState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(
+                            items = snapshots,
+                            key = { it.id },
+                            contentType = { "snapshot_item" }
+                        ) { snap ->
+                            val snapDate = remember(snap.createdAtMs) {
+                                BackupDateFormats.formatSnapshot(snap.createdAtMs)
+                            }
+                            val snapSize = remember(snap.compressedBytes) {
+                                CloudBackupCodec.formatByteSize(snap.compressedBytes)
+                            }
 
                             GroupedCard(colors = colors) {
                                 Column(
@@ -769,6 +824,7 @@ fun DataBackupSection(
                     showDeleteAccountDialog = false
                 }
             },
+            dismissEnabled = !isVerifyingDeletePassword && !isActionInFlight,
             modifier = Modifier.testTag("supabase_delete_account_sheet")
         ) {
             AnimatedContent(
@@ -847,14 +903,22 @@ fun DataBackupSection(
                                                 isVerifyingDeletePassword = true
                                                 deletePasswordError = null
                                                 coroutineScope.launch {
-                                                    val result = onVerifySupabasePassword(deletePasswordInput)
-                                                    isVerifyingDeletePassword = false
-                                                    if (result.isSuccess) {
-                                                        deleteCountdownSeconds = 5
-                                                        deleteDialogStep = 2
-                                                    } else {
-                                                        deletePasswordError = result.exceptionOrNull()?.message
+                                                    try {
+                                                        val result = onVerifySupabasePassword(deletePasswordInput)
+                                                        if (result.isSuccess) {
+                                                            deleteCountdownSeconds = 5
+                                                            deleteDialogStep = 2
+                                                        } else {
+                                                            deletePasswordError = result.exceptionOrNull()?.message
+                                                                ?: "Incorrect account password."
+                                                        }
+                                                    } catch (ce: CancellationException) {
+                                                        throw ce
+                                                    } catch (e: Exception) {
+                                                        deletePasswordError = e.localizedMessage
                                                             ?: "Incorrect account password."
+                                                    } finally {
+                                                        isVerifyingDeletePassword = false
                                                     }
                                                 }
                                             }
@@ -890,17 +954,27 @@ fun DataBackupSection(
                             primaryLabel = if (isVerifyingDeletePassword) "Verifying..." else "Verify",
                             onPrimaryClick = {
                                 focusManager.clearFocus()
-                                isVerifyingDeletePassword = true
-                                deletePasswordError = null
-                                coroutineScope.launch {
-                                    val result = onVerifySupabasePassword(deletePasswordInput)
-                                    isVerifyingDeletePassword = false
-                                    if (result.isSuccess) {
-                                        deleteCountdownSeconds = 5
-                                        deleteDialogStep = 2
-                                    } else {
-                                        deletePasswordError = result.exceptionOrNull()?.message
-                                            ?: "Incorrect account password."
+                                if (deletePasswordInput.isNotBlank() && !isVerifyingDeletePassword) {
+                                    isVerifyingDeletePassword = true
+                                    deletePasswordError = null
+                                    coroutineScope.launch {
+                                        try {
+                                            val result = onVerifySupabasePassword(deletePasswordInput)
+                                            if (result.isSuccess) {
+                                                deleteCountdownSeconds = 5
+                                                deleteDialogStep = 2
+                                            } else {
+                                                deletePasswordError = result.exceptionOrNull()?.message
+                                                    ?: "Incorrect account password."
+                                            }
+                                        } catch (ce: CancellationException) {
+                                            throw ce
+                                        } catch (e: Exception) {
+                                            deletePasswordError = e.localizedMessage
+                                                ?: "Incorrect account password."
+                                        } finally {
+                                            isVerifyingDeletePassword = false
+                                        }
                                     }
                                 }
                             },
@@ -1040,11 +1114,12 @@ fun DataBackupSection(
             } else {
                 "No backup yet"
             }
-            val lastSyncLabel = if (supabaseSyncState.lastSyncAt > 0L) {
-                SimpleDateFormat("MMM d, HH:mm", Locale.US)
-                    .format(Date(supabaseSyncState.lastSyncAt))
-            } else {
-                "Never"
+            val lastSyncLabel = remember(supabaseSyncState.lastSyncAt) {
+                if (supabaseSyncState.lastSyncAt > 0L) {
+                    BackupDateFormats.formatShort(supabaseSyncState.lastSyncAt)
+                } else {
+                    "Never"
+                }
             }
             val lastSyncSubtitleLabel = if (supabaseSyncState.autoSyncEnabled) {
                 "Auto sync on"
@@ -1858,7 +1933,7 @@ fun DataBackupSection(
                 Column(modifier = Modifier.fillMaxWidth()) {
                     SettingsRow(
                         title = "Export Backup File",
-                        subtitle = "Save a compressed JSON file to your device",
+                        subtitle = "Save a compressed backup file to your device",
                         iconRole = AppIconRole.FILE_DOWNLOAD,
                         trailing = {
                             if (isExporting) {
@@ -1876,11 +1951,17 @@ fun DataBackupSection(
                                 isExporting = true
                                 coroutineScope.launch {
                                     try {
-                                        val json = onExportJson()
-                                        pendingExportData = json
-                                        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                                        onBeforeExternalActivityLaunch()
-                                        exportLauncher.launch("goony_backup_$timestamp.json")
+                                        val timestamp = BackupDateFormats.formatFileTimestamp()
+                                        if (onExportBytes != null) {
+                                            pendingExportBytes = onExportBytes()
+                                            onBeforeExternalActivityLaunch()
+                                            exportLauncher.launch("goony_backup_$timestamp.json.gz")
+                                        } else {
+                                            val json = onExportJson()
+                                            pendingExportData = json
+                                            onBeforeExternalActivityLaunch()
+                                            exportLauncher.launch("goony_backup_$timestamp.json")
+                                        }
                                     } catch (e: Exception) {
                                         isExporting = false
                                         exportStatusMessage = "Export failed: ${e.localizedMessage ?: "Unknown error"}"
@@ -1944,7 +2025,7 @@ fun DataBackupSection(
                             {
                                 isImporting = true
                                 onBeforeExternalActivityLaunch()
-                                importLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+                                importLauncher.launch(arrayOf("application/gzip", "application/x-gzip", "application/json", "text/*", "*/*"))
                             }
                         } else null,
                         modifier = Modifier.testTag("local_import_button")
@@ -1982,7 +2063,7 @@ fun DataBackupSection(
             }
 
             SettingsFooterCaption(
-                text = "Export your library and settings into a single JSON file to back up or transfer between devices."
+                text = "Export your library and settings into a compact backup file (legacy .json files are also supported on import)."
             )
         }
     }

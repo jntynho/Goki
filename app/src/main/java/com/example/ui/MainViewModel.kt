@@ -1257,7 +1257,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val hideStashCompilations: Boolean = false,
         val hideVr: Boolean = false,
         val hideUpcoming: Boolean = false,
-        val studioFilterSignature: String = ""
+        val studioFilterSignature: String = "",
+        val isJavStash: Boolean = false,
+        val isPornhubMode: Boolean = false,
+        val hasLoadedSuccessfully: Boolean = false
     )
 
     data class StudioScreenCacheEntry(
@@ -1279,7 +1282,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val parentStudioId: String? = null,
         val parentStudioName: String? = null,
         val parentStudioLogoUrl: String? = null,
-        val subStudios: List<com.example.network.StashStudioRef> = emptyList()
+        val subStudios: List<com.example.network.StashStudioRef> = emptyList(),
+        val isJavStash: Boolean = false,
+        val hasLoadedSuccessfully: Boolean = false
     )
 
     data class SexMexPerformerCacheEntry(
@@ -1334,14 +1339,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return java.util.Collections.synchronizedMap(lru)
     }
 
-    private val actorScreenCache = synchronizedLruMap<String, ActorScreenCacheEntry>(24)
-    private val studioScreenCache = synchronizedLruMap<String, StudioScreenCacheEntry>(24)
-    private val sexMexPerformerCache = synchronizedLruMap<String, SexMexPerformerCacheEntry>(24)
-    private val pornhubPerformerCache = synchronizedLruMap<String, PornhubPerformerCacheEntry>(36)
-    private val pornhubFeedCache = synchronizedLruMap<String, PornhubFeedCacheEntry>(24)
-    private val xhamsterPerformerCache = synchronizedLruMap<String, XhamsterPerformerCacheEntry>(36)
-    private val xhamsterFeedCache = synchronizedLruMap<String, XhamsterFeedCacheEntry>(24)
+    private val actorScreenCache = synchronizedLruMap<String, ActorScreenCacheEntry>(12)
+    private val studioScreenCache = synchronizedLruMap<String, StudioScreenCacheEntry>(12)
+    private val sexMexPerformerCache = synchronizedLruMap<String, SexMexPerformerCacheEntry>(16)
+    private val pornhubPerformerCache = synchronizedLruMap<String, PornhubPerformerCacheEntry>(24)
+    private val pornhubFeedCache = synchronizedLruMap<String, PornhubFeedCacheEntry>(16)
+    private val xhamsterPerformerCache = synchronizedLruMap<String, XhamsterPerformerCacheEntry>(24)
+    private val xhamsterFeedCache = synchronizedLruMap<String, XhamsterFeedCacheEntry>(16)
     private val resolvedSceneMetadataMap = synchronizedLruMap<String, StashScene>(160)
+
+    private fun trimLruMapByRatio(map: MutableMap<*, *>, keepRatio: Float) {
+        synchronized(map) {
+            if (keepRatio <= 0f) {
+                map.clear()
+                return
+            }
+            val targetSize = (map.size * keepRatio).toInt().coerceAtLeast(0)
+            val toRemove = map.size - targetSize
+            if (toRemove <= 0) return
+            val iterator = map.entries.iterator()
+            var removed = 0
+            while (iterator.hasNext() && removed < toRemove) {
+                iterator.next()
+                iterator.remove()
+                removed++
+            }
+        }
+    }
+
+    internal fun trimProfileScreenCaches(keepRatio: Float) {
+        trimLruMapByRatio(actorScreenCache, keepRatio)
+        trimLruMapByRatio(studioScreenCache, keepRatio)
+        trimLruMapByRatio(sexMexPerformerCache, keepRatio)
+        trimLruMapByRatio(pornhubPerformerCache, keepRatio)
+        trimLruMapByRatio(xhamsterPerformerCache, keepRatio)
+        trimLruMapByRatio(resolvedSceneMetadataMap, keepRatio)
+    }
 
     fun updateResolvedSceneMetadata(scene: StashScene) {
         if (scene.id.isNotBlank()) {
@@ -1533,34 +1566,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun getActorPreferredSortMode(actorCacheKey: String): StashSceneSortMode {
+    fun getActorPreferredSortMode(actorCacheKey: String, fallbackKey: String? = null): StashSceneSortMode {
         return actorScreenCache[actorCacheKey]?.sortMode
             ?: perEntitySceneSortModes[actorCacheKey]
+            ?: fallbackKey?.let { actorScreenCache[it]?.sortMode ?: perEntitySceneSortModes[it] }
             ?: _actorSceneSortMode.value
     }
 
-    fun getStudioPreferredSortMode(screenKey: String): StashSceneSortMode {
+    fun getStudioPreferredSortMode(screenKey: String, fallbackKey: String? = null): StashSceneSortMode {
         return studioScreenCache[screenKey]?.sortMode
             ?: perEntitySceneSortModes[screenKey]
+            ?: fallbackKey?.let { studioScreenCache[it]?.sortMode ?: perEntitySceneSortModes[it] }
             ?: _studioSceneSortMode.value
     }
 
     fun getActorSortModeForHome(actor: ActorEntity): StashSceneSortMode {
         val prefix = if (actor.isJavStash) "jav_" else "stash_"
-        val candidateKey = "${prefix}${actor.stashDbId.orEmpty().trim()}_${actor.name.trim().lowercase()}"
-        return actorScreenCache[candidateKey]?.sortMode
-            ?: perEntitySceneSortModes[candidateKey]
-            ?: actorScreenCache[actor.stashDbId.orEmpty().ifBlank { actor.name }]?.sortMode
-            ?: _actorSceneSortMode.value
+        val idPart = actor.stashDbId.orEmpty().trim()
+        val rawLower = actor.name.trim().lowercase()
+        val cleanLower = com.example.data.util.ActorPhotoFraming.cleanActorNameForLookup(actor.name).lowercase()
+        val candidateKeys = buildList {
+            add("${prefix}${idPart}_${rawLower}")
+            if (cleanLower.isNotEmpty() && cleanLower != rawLower) {
+                add("${prefix}${idPart}_${cleanLower}")
+            }
+            if (idPart.isNotEmpty()) {
+                add("${prefix}_${cleanLower.ifEmpty { rawLower }}")
+            }
+            if (!actor.isJavStash) {
+                add("ph_${idPart}_${cleanLower.ifEmpty { rawLower }}")
+            }
+            add(idPart.ifBlank { actor.name })
+        }
+        for (k in candidateKeys) {
+            actorScreenCache[k]?.sortMode?.let { return it }
+            perEntitySceneSortModes[k]?.let { return it }
+        }
+        return _actorSceneSortMode.value
     }
 
     fun getStudioSortModeForHome(studio: StudioEntity): StashSceneSortMode {
         val prefix = if (studio.isJavStash) "jav_" else "stash_"
-        val candidateKey = "${prefix}${studio.stashDbId.orEmpty().trim()}_${studio.name.trim().lowercase()}"
-        return studioScreenCache[candidateKey]?.sortMode
-            ?: perEntitySceneSortModes[candidateKey]
-            ?: studioScreenCache[studio.stashDbId.orEmpty().ifBlank { studio.name }]?.sortMode
-            ?: _studioSceneSortMode.value
+        val idPart = studio.stashDbId.orEmpty().trim()
+        val rawLower = studio.name.trim().lowercase()
+        val candidateKeys = buildList {
+            add("${prefix}${idPart}_${rawLower}")
+            if (idPart.isNotEmpty()) {
+                add("${prefix}_${rawLower}")
+            }
+            add(idPart.ifBlank { studio.name })
+        }
+        for (k in candidateKeys) {
+            studioScreenCache[k]?.sortMode?.let { return it }
+            perEntitySceneSortModes[k]?.let { return it }
+        }
+        return _studioSceneSortMode.value
     }
 
     fun setActorSceneSortMode(actorCacheKey: String, sortMode: StashSceneSortMode) {
@@ -2615,9 +2675,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setHideUpcomingJavScenes(enabled: Boolean) {
-        val current = settings.value
-        if (current.hideUpcomingJavScenes == enabled) return
-        updateSettings(current.copy(hideUpcomingJavScenes = enabled))
+        updateSettings { current ->
+            if (current.hideUpcomingJavScenes == enabled) current else current.copy(hideUpcomingJavScenes = enabled)
+        }
     }
 
     private val blockedStudioNameIdMap = ConcurrentHashMap<String, String>()
@@ -2807,18 +2867,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         for (key in keys) {
             val entry = actorScreenCache[key] ?: continue
             val baseRaw = entry.rawScenes.ifEmpty { entry.scenes }
-            val filtered = applySceneFilters(baseRaw, currentSettings)
-            if (filtered.isEmpty() && entry.canLoadMore) {
-                actorScreenCache.remove(key)
+            val effectiveHideStash = !entry.isJavStash && !entry.isPornhubMode && currentSettings.hideStashCompilations
+            val filtered = if (entry.isPornhubMode) {
+                baseRaw
             } else {
-                actorScreenCache[key] = entry.copy(
-                    scenes = filtered,
-                    rawScenes = baseRaw,
-                    blockMalePerformers = currentSettings.blockMalePerformers,
-                    hideStashCompilations = currentSettings.hideStashCompilations,
-                    hideUpcoming = currentSettings.hideUpcomingJavScenes,
-                    studioFilterSignature = newSignature
-                )
+                val filterSettings = if (effectiveHideStash == currentSettings.hideStashCompilations) {
+                    currentSettings
+                } else {
+                    currentSettings.copy(hideStashCompilations = false)
+                }
+                applySceneFilters(baseRaw, filterSettings)
+            }
+            synchronized(actorScreenCache) {
+                if (actorScreenCache[key] !== entry) return@synchronized
+                if (filtered.isEmpty() && entry.canLoadMore) {
+                    actorScreenCache.remove(key)
+                } else {
+                    val storedRaw = if (filtered.size == baseRaw.size) emptyList() else baseRaw
+                    actorScreenCache[key] = entry.copy(
+                        scenes = filtered,
+                        rawScenes = storedRaw,
+                        blockMalePerformers = currentSettings.blockMalePerformers,
+                        hideStashCompilations = effectiveHideStash,
+                        hideUpcoming = currentSettings.hideUpcomingJavScenes,
+                        studioFilterSignature = newSignature
+                    )
+                }
             }
         }
     }
@@ -2829,18 +2903,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         for (key in keys) {
             val entry = studioScreenCache[key] ?: continue
             val baseRaw = entry.rawScenes.ifEmpty { entry.scenes }
-            val filtered = applySceneFilters(baseRaw, currentSettings)
-            if (filtered.isEmpty() && entry.canLoadMore) {
-                studioScreenCache.remove(key)
+            val effectiveHideStash = !entry.isJavStash && currentSettings.hideStashCompilations
+            val filterSettings = if (effectiveHideStash == currentSettings.hideStashCompilations) {
+                currentSettings
             } else {
-                studioScreenCache[key] = entry.copy(
-                    scenes = filtered,
-                    rawScenes = baseRaw,
-                    blockMalePerformers = currentSettings.blockMalePerformers,
-                    hideStashCompilations = currentSettings.hideStashCompilations,
-                    hideUpcoming = currentSettings.hideUpcomingJavScenes,
-                    studioFilterSignature = newSignature
-                )
+                currentSettings.copy(hideStashCompilations = false)
+            }
+            val filtered = applySceneFilters(baseRaw, filterSettings)
+            synchronized(studioScreenCache) {
+                if (studioScreenCache[key] !== entry) return@synchronized
+                if (filtered.isEmpty() && entry.canLoadMore) {
+                    studioScreenCache.remove(key)
+                } else {
+                    val storedRaw = if (filtered.size == baseRaw.size) emptyList() else baseRaw
+                    studioScreenCache[key] = entry.copy(
+                        scenes = filtered,
+                        rawScenes = storedRaw,
+                        blockMalePerformers = currentSettings.blockMalePerformers,
+                        hideStashCompilations = effectiveHideStash,
+                        hideUpcoming = currentSettings.hideUpcomingJavScenes,
+                        studioFilterSignature = newSignature
+                    )
+                }
             }
         }
     }
@@ -3013,7 +3097,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val allStudios = repository.allStudios.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val settings: StateFlow<SettingsEntity> = repository.settings
         .map { it ?: SettingsEntity() }
-        .onEach { persistStartupSettingsSnapshot(it) }
+        .onEach { emitted ->
+            synchronized(settingsUpdateLock) {
+                if (pendingSettingsWriteCount == 0) {
+                    latestSettingsWriteCandidate = emitted
+                }
+            }
+            persistStartupSettingsSnapshot(emitted)
+        }
         .stateIn(viewModelScope, SharingStarted.Eagerly, loadCachedStartupSettingsSync())
 
     val allNotifications = combine(
@@ -3297,6 +3388,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val perEntityStrings = perEntitySceneSortModes.entries
             .take(200)
             .associate { it.key to it.value.name }
+        val perPhStrings = perPornhubProfileSortModes.entries
+            .take(200)
+            .associate { it.key to it.value.name }
+        val perXhSortStrings = perXhamsterProfileSortModes.entries
+            .take(200)
+            .associate { it.key to it.value.name }
+        val perXhQualityStrings = perXhamsterProfileQualityFilters.entries
+            .take(200)
+            .associate { it.key to it.value.name }
         return com.example.util.VaultUiPreferences(
             javHideCompilations = _hideJavCompilations.value,
             javHideVr = _hideJavVr.value,
@@ -3311,7 +3411,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             savedCreatorsSortOption = savedSortOption.value.name,
             pawchiveSavedSortOption = pawchiveSavedSortOption.value.name,
             customPornhubCatalogues = _customPornhubCatalogues.value,
-            customXhamsterCatalogues = _customXhamsterCatalogues.value
+            customXhamsterCatalogues = _customXhamsterCatalogues.value,
+            deletedCatalogIds = _deletedCatalogIds.value,
+            perPornhubProfileSortModes = perPhStrings,
+            perXhamsterProfileSortModes = perXhSortStrings,
+            perXhamsterProfileQualityFilters = perXhQualityStrings
         )
     }
 
@@ -3472,6 +3576,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             map.values.toList()
         }.distinctBy { it.id.lowercase() }
         _customXhamsterCatalogues.value = combinedXhCatalogues
+
+        if (replaceAll) {
+            _deletedCatalogIds.value = uiPrefs.deletedCatalogIds
+            perPornhubProfileSortModes.clear()
+            perXhamsterProfileSortModes.clear()
+            perXhamsterProfileQualityFilters.clear()
+        } else if (uiPrefs.deletedCatalogIds.isNotEmpty()) {
+            _deletedCatalogIds.update { it + uiPrefs.deletedCatalogIds }
+        }
+        uiPrefs.perPornhubProfileSortModes.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank()) {
+                perPornhubProfileSortModes[k] = PornhubProfileSort.fromNameOrDefault(v)
+            }
+        }
+        uiPrefs.perXhamsterProfileSortModes.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank()) {
+                perXhamsterProfileSortModes[k] = XhamsterProfileSort.fromNameOrDefault(v)
+            }
+        }
+        uiPrefs.perXhamsterProfileQualityFilters.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank()) {
+                perXhamsterProfileQualityFilters[k] = XhamsterQualityFilter.fromNameOrDefault(v)
+            }
+        }
 
         if (commitSynchronously) {
             persistUiPreferencesToDiskSync()
@@ -4057,7 +4185,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveStudio(studio: StudioEntity) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.insertStudio(studio)
             syncStudioCircleBgToSettings(studio.name, studio.logoBgColor)
             reconcileUnreadSubStudioNotifications()
@@ -4171,8 +4299,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val settingsUpdateLock = Any()
+    @Volatile
+    private var latestSettingsWriteCandidate: SettingsEntity? = null
+    private var pendingSettingsWriteCount: Int = 0
+    private val settingsWriteGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun updateSettings(transform: (SettingsEntity) -> SettingsEntity) {
+        val nextSettings = synchronized(settingsUpdateLock) {
+            val base = latestSettingsWriteCandidate ?: settings.value
+            val next = transform(base)
+            if (next == base) return
+            latestSettingsWriteCandidate = next
+            next
+        }
+        updateSettings(nextSettings)
+    }
+
     fun updateSettings(newSettings: SettingsEntity) {
-        val prev = settings.value
+        val prev = synchronized(settingsUpdateLock) {
+            val p = latestSettingsWriteCandidate ?: settings.value
+            if (newSettings == p) return
+            latestSettingsWriteCandidate = newSettings
+            pendingSettingsWriteCount++
+            p
+        }
+        val writeGen = settingsWriteGeneration.incrementAndGet()
         if (prev.realDebridApiKey != newSettings.realDebridApiKey ||
             prev.torboxApiKey != newSettings.torboxApiKey ||
             prev.debridOrder != newSettings.debridOrder
@@ -4180,7 +4332,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             com.example.network.debrid.DebridManager.clearAllCaches()
         }
         persistStartupSettingsSnapshot(newSettings)
-        viewModelScope.launch { repository.updateSettings(newSettings) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (settingsWriteGeneration.get() == writeGen) {
+                    repository.updateSettings(newSettings)
+                }
+            } finally {
+                synchronized(settingsUpdateLock) {
+                    pendingSettingsWriteCount = (pendingSettingsWriteCount - 1).coerceAtLeast(0)
+                }
+            }
+        }
         scheduleAutoCloudSync()
         val reenabledCatalogs = (prev.disabledCatalogIds - newSettings.disabledCatalogIds.toSet()).toSet()
         if (reenabledCatalogs.isNotEmpty() && hasInitializedHomeCatalog.get()) {
@@ -4465,6 +4627,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private fun knownLocalSnapshotHashes(userId: String): Set<String> {
+        return VaultSnapshotStore.loadForUser(getApplication(), userId)
+            .mapNotNull { it.payloadHash.trim().takeIf(String::isNotEmpty) }
+            .toSet()
+    }
+
     private suspend fun saveLocalSafetySnapshot(
         reason: String,
         source: String = "LOCAL",
@@ -4727,11 +4895,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             // Refresh rolling cloud snapshots list (user_vault_history table first, legacy metadata fallback)
+            val knownHashes = knownLocalSnapshotHashes(activeUserId)
             val cloudSnapshotsRes = com.example.network.SupabaseSyncService.fetchCloudSnapshots(
                 projectUrl = state.projectUrl,
                 apiKey = state.publishableKey,
                 accessToken = activeToken,
-                userId = activeUserId
+                userId = activeUserId,
+                knownLocalHashes = knownHashes
             )
             if (cloudSnapshotsRes.isSuccess) {
                 val mergedSnapshots = VaultSnapshotStore.mergeRemoteSnapshots(
@@ -4896,7 +5066,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         projectUrl = state.projectUrl,
                         apiKey = state.publishableKey,
                         accessToken = activeToken,
-                        userId = activeUserId
+                        userId = activeUserId,
+                        knownLocalHashes = knownHashes
                     )
 
                     if (downloadRes.isFailure) {
@@ -5907,11 +6078,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
+                val knownHashes = knownLocalSnapshotHashes(activeUserId)
                 var downloadRes = com.example.network.SupabaseSyncService.downloadVaultBackup(
                     projectUrl = state.projectUrl,
                     apiKey = state.publishableKey,
                     accessToken = activeToken,
-                    userId = activeUserId
+                    userId = activeUserId,
+                    knownLocalHashes = knownHashes
                 )
                 if (downloadRes.isFailure) {
                     val refreshTok = supabasePrefs().getString("sb_refresh_token", "").orEmpty()
@@ -5929,7 +6102,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 projectUrl = state.projectUrl,
                                 apiKey = state.publishableKey,
                                 accessToken = activeToken,
-                                userId = activeUserId
+                                userId = activeUserId,
+                                knownLocalHashes = knownHashes
                             )
                         }
                     }
@@ -6344,7 +6518,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         projectUrl = state.projectUrl,
                         apiKey = state.publishableKey,
                         accessToken = accessToken,
-                        userId = activeUserId
+                        userId = activeUserId,
+                        knownLocalHashes = knownLocalSnapshotHashes(activeUserId)
                     )
                     val downloaded = downloadRes.getOrNull()
                     val decodedCloud = downloaded?.let { com.example.util.CloudBackupCodec.decode(it.payload).getOrNull() }
@@ -6547,11 +6722,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
+                val knownHashes = knownLocalSnapshotHashes(activeUserId)
                 var downloadRes = com.example.network.SupabaseSyncService.downloadVaultBackup(
                     projectUrl = state.projectUrl,
                     apiKey = state.publishableKey,
                     accessToken = accessToken,
-                    userId = activeUserId
+                    userId = activeUserId,
+                    knownLocalHashes = knownHashes
                 )
 
                 if (downloadRes.isFailure) {
@@ -6569,7 +6746,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 projectUrl = state.projectUrl,
                                 apiKey = state.publishableKey,
                                 accessToken = newSession.accessToken,
-                                userId = newSession.userId.ifBlank { activeUserId }
+                                userId = newSession.userId.ifBlank { activeUserId },
+                                knownLocalHashes = knownHashes
                             )
                         }
                     }
@@ -6663,10 +6841,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Ultra-compact URL-Only + GZIP level-9 backup export (valid JSON envelope: {"gv":3,"mode":"url_only_gzip","gz":"..."})
+    // Ultra-compact URL-Only + GZIP level-9 backup export (valid JSON envelope: {"gv":4,"h":"...","gz":"..."})
     suspend fun exportDataJson(): String = withContext(Dispatchers.IO) {
         val result = buildCompressedBackup()
         result.payload
+    }
+
+    // Raw binary GZIP backup export (eliminates +33% Base64 encoding overhead for local export files)
+    suspend fun exportDataBytes(): ByteArray = withContext(Dispatchers.IO) {
+        val links = repository.allLinks.first()
+        val actors = repository.allActors.first()
+        val studios = repository.allStudios.first()
+        val bookmarks = bookmarkedIds.value
+        val savedScenes = _savedCatalogScenes.value
+        val watchedHistory = _historyScenes.value
+        val savedCreators = _savedOnlyhavenCreators.value
+        val savedPosts = _savedOnlyhavenPosts.value
+        val savedPawchiveCreators = _savedPawchiveCreators.value
+        val savedPawchivePosts = _savedPawchivePosts.value
+        val currentSett = repository.settings.first() ?: settings.value
+        com.example.util.CloudBackupCodec.encodeToGzipBytes(
+            links = links,
+            actors = actors,
+            studios = studios,
+            bookmarkedIds = bookmarks,
+            savedCatalogScenes = savedScenes,
+            settings = currentSett,
+            historyScenes = watchedHistory,
+            savedOnlyhavenCreators = savedCreators,
+            savedOnlyhavenPosts = savedPosts,
+            savedPawchiveCreators = savedPawchiveCreators,
+            savedPawchivePosts = savedPawchivePosts,
+            uiPrefs = captureCurrentUiPreferences()
+        ).gzipBytes
     }
 
     suspend fun importJsonData(
@@ -6680,151 +6887,112 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     decodedResult.exceptionOrNull() ?: IllegalArgumentException("Invalid backup format")
                 )
             }
-            val data = decodedResult.getOrThrow()
-
-            if (data.actors.isNotEmpty()) {
-                repository.insertActors(data.actors)
-                scheduleWarmActorImages(data.actors)
-            }
-            if (data.studios.isNotEmpty()) {
-                repository.insertStudios(data.studios)
-            }
-            if (data.links.isNotEmpty()) {
-                repository.insertLinks(data.links)
-            }
-            if (data.bookmarkedIds.isNotEmpty()) {
-                val merged = bookmarkedIds.value + data.bookmarkedIds
-                bookmarkedIds.value = merged
-                persistBookmarkedIds(merged)
-            }
-            if (data.savedCatalogScenes.isNotEmpty()) {
-                val existingIds = _savedCatalogScenes.value.map { it.id }.toSet()
-                val newOnes = data.savedCatalogScenes.filter { it.id !in existingIds }
-                val mergedScenes = (_savedCatalogScenes.value + newOnes).distinctBy { it.id }
-                _savedCatalogScenes.value = mergedScenes
-                persistSavedCatalogScenes(mergedScenes)
-            }
-            if (data.historyScenes.isNotEmpty()) {
-                val existingIds = _historyScenes.value.map { it.id.lowercase() }.toSet()
-                val newHistory = data.historyScenes.filter { it.id.lowercase() !in existingIds }
-                val mergedHistory = (_historyScenes.value + newHistory)
-                    .distinctBy { it.id.lowercase() }
-                    .take(MAX_WATCH_HISTORY_SCENES)
-                _historyScenes.value = mergedHistory
-                persistHistoryScenes(mergedHistory)
-            }
-            val importedOnlyhavenCreators = data.savedOnlyhavenCreators.filterNot {
-                com.example.network.PawchiveScraper.isPawchiveCreator(it)
-            }
-            if (importedOnlyhavenCreators.isNotEmpty()) {
-                val existingCreatorKeys = _savedOnlyhavenCreators.value.map { "${it.service.lowercase()}_${it.id.lowercase()}" }.toSet()
-                val newCreators = importedOnlyhavenCreators.filter { "${it.service.lowercase()}_${it.id.lowercase()}" !in existingCreatorKeys }
-                val mergedCreators = (_savedOnlyhavenCreators.value + newCreators)
-                    .distinctBy { "${it.service.lowercase()}_${it.id.lowercase()}" }
-                _savedOnlyhavenCreators.value = mergedCreators
-                _savedCreatorKeys.value = mergedCreators.map { "${it.service}_${it.id}" }.toSet()
-                persistSavedOnlyhavenCreators(mergedCreators)
-            }
-            val importedPawchiveCreators = (data.savedPawchiveCreators +
-                data.savedOnlyhavenCreators.filter { com.example.network.PawchiveScraper.isPawchiveCreator(it) })
-            if (importedPawchiveCreators.isNotEmpty()) {
-                val existingCreatorKeys = _savedPawchiveCreators.value.map { "${it.service.lowercase()}_${it.id.lowercase()}" }.toSet()
-                val newCreators = importedPawchiveCreators.filter { "${it.service.lowercase()}_${it.id.lowercase()}" !in existingCreatorKeys }
-                val mergedCreators = (_savedPawchiveCreators.value + newCreators)
-                    .distinctBy { "${it.service.lowercase()}_${it.id.lowercase()}" }
-                _savedPawchiveCreators.value = mergedCreators
-                _savedPawchiveCreatorKeys.value = mergedCreators.map { "${it.service}_${it.id}" }.toSet()
-                persistSavedPawchiveCreators(mergedCreators)
-            }
-            fun savedPostUniqueKey(p: OnlyhavenSavedPost): String {
-                val s = p.creatorService.lowercase()
-                val pid = p.mediaItem.postId.ifEmpty { p.mediaItem.id }.lowercase()
-                return if (s.isNotEmpty()) "${s}_$pid" else pid.ifEmpty { p.id.lowercase() }
-            }
-            val importedOnlyhavenPosts = data.savedOnlyhavenPosts.filterNot {
-                com.example.network.PawchiveScraper.isPawchiveSavedPost(it)
-            }
-            if (importedOnlyhavenPosts.isNotEmpty()) {
-                val existingPostKeys = _savedOnlyhavenPosts.value.map { savedPostUniqueKey(it) }.toSet()
-                val newPosts = importedOnlyhavenPosts.filter { savedPostUniqueKey(it) !in existingPostKeys }
-                val mergedPosts = (_savedOnlyhavenPosts.value + newPosts).distinctBy { savedPostUniqueKey(it) }
-                _savedOnlyhavenPosts.value = mergedPosts
-                _savedPostKeys.value = buildSavedPostKeys(mergedPosts)
-                persistSavedOnlyhavenPosts(mergedPosts)
-            }
-            val importedPawchivePosts = (data.savedPawchivePosts +
-                data.savedOnlyhavenPosts.filter { com.example.network.PawchiveScraper.isPawchiveSavedPost(it) })
-            if (importedPawchivePosts.isNotEmpty()) {
-                val existingPostKeys = _savedPawchivePosts.value.map { savedPostUniqueKey(it) }.toSet()
-                val newPosts = importedPawchivePosts.filter { savedPostUniqueKey(it) !in existingPostKeys }
-                val mergedPosts = (_savedPawchivePosts.value + newPosts).distinctBy { savedPostUniqueKey(it) }
-                _savedPawchivePosts.value = mergedPosts
-                _savedPawchivePostKeys.value = buildSavedPostKeys(mergedPosts)
-                persistSavedPawchivePosts(mergedPosts)
-            }
-            data.uiPrefs?.let { importedUiPrefs ->
-                applyRestoredUiPreferences(importedUiPrefs, replaceAll = false)
-            }
-            data.settings?.let { importedSett ->
-                val currentSett = repository.settings.first() ?: settings.value
-                val mergedSett = importedSett.copy(
-                    id = 1,
-                    isPasscodeEnabled = currentSett.isPasscodeEnabled,
-                    passcodeHash = currentSett.passcodeHash,
-                    realDebridApiKey = importedSett.realDebridApiKey.ifBlank { currentSett.realDebridApiKey },
-                    torboxApiKey = importedSett.torboxApiKey.ifBlank { currentSett.torboxApiKey },
-                    stashDbApiKey = importedSett.stashDbApiKey.ifBlank { currentSett.stashDbApiKey },
-                    javstashApiKey = importedSett.javstashApiKey.ifBlank { currentSett.javstashApiKey },
-                    geminiApiKey = importedSett.geminiApiKey.ifBlank { currentSett.geminiApiKey },
-                    defaultKeysSeeded = true
-                )
-                repository.updateSettings(mergedSett)
-            }
-
-            if (triggerAutoSync) {
-                scheduleAutoCloudSync()
-            }
-            Result.success(data.totalItemCount)
+            applyImportedDecodedData(decodedResult.getOrThrow(), triggerAutoSync = triggerAutoSync)
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             Result.failure(e)
         }
     }
 
+    suspend fun importBackupBytes(
+        rawBytes: ByteArray,
+        triggerAutoSync: Boolean = true
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        try {
+            val decodedResult = com.example.util.CloudBackupCodec.decodeBytes(rawBytes)
+            if (decodedResult.isFailure) {
+                return@withContext Result.failure(
+                    decodedResult.exceptionOrNull() ?: IllegalArgumentException("Invalid or corrupted backup file")
+                )
+            }
+            applyImportedDecodedData(decodedResult.getOrThrow(), triggerAutoSync = triggerAutoSync)
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun applyImportedDecodedData(
+        data: com.example.util.DecodedBackupData,
+        triggerAutoSync: Boolean
+    ): Result<Int> {
+        if (computeLocalRealUserItemsCount() > 0) {
+            runCatching {
+                saveLocalSafetySnapshot(
+                    reason = VaultSnapshotReason.BEFORE_RESTORE,
+                    source = "LOCAL"
+                )
+            }
+        }
+        smartMergeRemoteBackupIntoLocal(
+            remoteData = data,
+            preferCloudSettingsWhenLocalUnchanged = true,
+            stripUntouchedSampleDataWhenRemoteHasRealData = false
+        )
+        if (triggerAutoSync) {
+            scheduleAutoCloudSync()
+        }
+        return Result.success(data.totalItemCount)
+    }
+
+    private val sampleDatasetMutex = kotlinx.coroutines.sync.Mutex()
+    private val _isProcessingSampleData = MutableStateFlow(false)
+    val isProcessingSampleData: StateFlow<Boolean> = _isProcessingSampleData.asStateFlow()
+
     fun importSampleDataset(onDone: (Int) -> Unit) {
+        if (_isProcessingSampleData.value) return
         viewModelScope.launch(Dispatchers.IO) {
-            repository.insertActors(com.example.data.util.SampleTestDataset.sampleActors)
-            repository.insertStudios(com.example.data.util.SampleTestDataset.sampleStudios)
-            repository.insertLinks(com.example.data.util.SampleTestDataset.sampleScenes)
-            withContext(Dispatchers.Main) {
-                onDone(com.example.data.util.SampleTestDataset.sampleScenes.size)
+            sampleDatasetMutex.withLock {
+                _isProcessingSampleData.value = true
+                try {
+                    repository.runInTransaction {
+                        repository.insertActors(com.example.data.util.SampleTestDataset.sampleActors)
+                        repository.insertStudios(com.example.data.util.SampleTestDataset.sampleStudios)
+                        repository.insertLinks(com.example.data.util.SampleTestDataset.sampleScenes)
+                    }
+                    scheduleAutoCloudSync()
+                    val count = com.example.data.util.SampleTestDataset.sampleScenes.size
+                    withContext(Dispatchers.Main) {
+                        onDone(count)
+                    }
+                } finally {
+                    _isProcessingSampleData.value = false
+                }
             }
         }
     }
 
     fun clearSampleDataset(onDone: (Int) -> Unit) {
+        if (_isProcessingSampleData.value) return
         viewModelScope.launch(Dispatchers.IO) {
-            val sceneIds = com.example.data.util.SampleTestDataset.sampleSceneIds
-            var count = 0
-            repository.runInTransaction {
-                sceneIds.forEach { id ->
-                    repository.deleteLinkById(id)
-                    count++
+            sampleDatasetMutex.withLock {
+                _isProcessingSampleData.value = true
+                try {
+                    val sceneIds = com.example.data.util.SampleTestDataset.sampleSceneIds
+                    var count = 0
+                    repository.runInTransaction {
+                        sceneIds.forEach { id ->
+                            repository.deleteLinkById(id)
+                            count++
+                        }
+                    }
+                    val cleanedSaved = _savedCatalogScenes.value.filterNot { it.id in sceneIds }
+                    if (cleanedSaved.size != _savedCatalogScenes.value.size) {
+                        _savedCatalogScenes.value = cleanedSaved
+                        persistSavedCatalogScenesSync(cleanedSaved)
+                    }
+                    getApplication<Application>()
+                        .getSharedPreferences("vault_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .putBoolean("sample_dataset_seeded_once", true)
+                        .commit()
+                    scheduleAutoCloudSync()
+                    withContext(Dispatchers.Main) {
+                        onDone(count)
+                    }
+                } finally {
+                    _isProcessingSampleData.value = false
                 }
-            }
-            val cleanedSaved = _savedCatalogScenes.value.filterNot { it.id in sceneIds }
-            if (cleanedSaved.size != _savedCatalogScenes.value.size) {
-                _savedCatalogScenes.value = cleanedSaved
-                persistSavedCatalogScenesSync(cleanedSaved)
-            }
-            getApplication<Application>()
-                .getSharedPreferences("vault_prefs", Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean("sample_dataset_seeded_once", true)
-                .commit()
-            scheduleAutoCloudSync()
-            withContext(Dispatchers.Main) {
-                onDone(count)
             }
         }
     }
@@ -10963,8 +11131,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val existing = repository.allActors.first()
                 .filterNot { com.example.network.SexMexScraper.isSexMexActorId(it.stashDbId) }
                 .find {
-                    it.name.trim().equals(cleanName, ignoreCase = true) ||
-                        (!performer.id.startsWith("sexmex:", ignoreCase = true) && !it.stashDbId.isNullOrBlank() && it.stashDbId == performer.id)
+                    it.isJavStash == performer.isJavStash && (
+                        it.name.trim().equals(cleanName, ignoreCase = true) ||
+                            (!performer.id.startsWith("sexmex:", ignoreCase = true) && !it.stashDbId.isNullOrBlank() && it.stashDbId == performer.id)
+                        )
                 }
             if (existing != null) {
                 repository.deleteActorById(existing.id)
@@ -11052,8 +11222,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (cleanName.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
             val existing = repository.allStudios.first().find {
-                it.name.trim().equals(cleanName, ignoreCase = true) ||
-                    (!studioId.isNullOrBlank() && !it.stashDbId.isNullOrBlank() && it.stashDbId == studioId)
+                it.isJavStash == isJavStash && (
+                    it.name.trim().equals(cleanName, ignoreCase = true) ||
+                        (!studioId.isNullOrBlank() && !it.stashDbId.isNullOrBlank() && it.stashDbId == studioId)
+                    )
             }
             if (existing != null) {
                 repository.deleteStudioById(existing.id)
@@ -13840,6 +14012,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
+        val weakVm = java.lang.ref.WeakReference(this)
+        com.example.util.CentralCacheRegistry.register { keepRatio ->
+            weakVm.get()?.trimProfileScreenCaches(keepRatio)
+        }
         loadUiPreferencesFromDisk()
         seedInitialDataIfEmpty()
         loadBookmarkedIds()
@@ -14860,26 +15036,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setHideHomeCatalogSortLabels(hide: Boolean) {
-        val current = settings.value
-        if (current.hideHomeCatalogSortLabels == hide) return
-        updateSettings(current.copy(hideHomeCatalogSortLabels = hide))
+        updateSettings { current ->
+            if (current.hideHomeCatalogSortLabels == hide) current else current.copy(hideHomeCatalogSortLabels = hide)
+        }
     }
 
     fun updateCustomCatalogName(catalogId: String, customName: String?) {
         val cleanId = catalogId.trim()
         if (cleanId.isEmpty()) return
-        val current = settings.value
-        val updated = com.example.data.local.entity.parseCustomCatalogNames(current.customCatalogNamesJson)
-            .toMutableMap()
-        val trimmed = customName?.trim().orEmpty()
-        if (trimmed.isEmpty()) {
-            updated.remove(cleanId)
-        } else {
-            updated[cleanId] = trimmed
-        }
-        val nextJson = com.example.data.local.entity.serializeCustomCatalogNames(updated)
-        if (nextJson != current.customCatalogNamesJson) {
-            updateSettings(current.copy(customCatalogNamesJson = nextJson))
+        updateSettings { current ->
+            val updated = com.example.data.local.entity.parseCustomCatalogNames(current.customCatalogNamesJson)
+                .toMutableMap()
+            val trimmed = customName?.trim().orEmpty()
+            if (trimmed.isEmpty()) {
+                updated.remove(cleanId)
+            } else {
+                updated[cleanId] = trimmed
+            }
+            val nextJson = com.example.data.local.entity.serializeCustomCatalogNames(updated)
+            if (nextJson == current.customCatalogNamesJson) current else current.copy(customCatalogNamesJson = nextJson)
         }
     }
 

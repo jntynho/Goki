@@ -73,12 +73,12 @@ import com.example.ui.components.PrivacyScrim
 import com.example.ui.components.SettingsBottomSheetOptionRow
 import com.example.ui.components.SettingsDivider
 import com.example.ui.components.SettingsModalBottomSheet
-import com.example.ui.components.ShimmerBrush
 import com.example.ui.components.StudioDetailsDialog
 import com.example.ui.components.StudioLogoBackgroundDialog
 import com.example.ui.components.isAppLightTheme
 import com.example.ui.components.rememberResolvedStudioCircleBackground
 import com.example.ui.components.rememberSettingsColors
+import com.example.ui.components.sharedShimmerBackground
 import com.example.ui.theme.LocalAccentColor
 import com.example.ui.theme.LocalBetaTestPrivacy
 import com.example.ui.theme.LocalVaultPalette
@@ -87,9 +87,14 @@ import com.example.ui.theme.icons.appIcon
 import com.example.ui.theme.privacyImageBlur
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+
+private val STUDIO_STASH_UUID_REGEX = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 /**
  * Dedicated Studio scenes screen navigated from Home / Details.
@@ -151,7 +156,6 @@ fun StudioScreen(
         "${if (effectiveIsJavStash) "jav" else "stash"}_${studioId.orEmpty().trim()}_${studioName.trim().lowercase()}"
     }
     val scrollKey = remember(screenKey) { "studio_screen_grid_$screenKey" }
-    val initialCache = remember(screenKey) { viewModel.getStudioScreenCache(screenKey) }
 
     var customEditedStudioId by rememberSaveable(screenKey) { mutableStateOf<String?>(null) }
 
@@ -176,19 +180,27 @@ fun StudioScreen(
     val isFavorited = matchedStudioEntity != null
     val effectiveStudioTitle = matchedStudioEntity?.name?.trim()?.takeIf { it.isNotEmpty() } ?: displayStudioTitle
 
-    var performerSearchQuery by rememberSaveable(screenKey) { mutableStateOf(initialCache?.performerQuery ?: "") }
+    var performerSearchQuery by rememberSaveable(screenKey) { mutableStateOf("") }
     var debouncedPerformerQuery by remember(screenKey) { mutableStateOf(performerSearchQuery.trim()) }
     var isSearchExpanded by rememberSaveable(screenKey) { mutableStateOf(performerSearchQuery.isNotEmpty()) }
-    var currentSort by rememberSaveable(screenKey) {
-        mutableStateOf(initialCache?.sortMode ?: viewModel.getStudioPreferredSortMode(screenKey))
+    val effectiveCacheKey = remember(screenKey, debouncedPerformerQuery) {
+        if (debouncedPerformerQuery.isBlank()) screenKey else "${screenKey}__q_${debouncedPerformerQuery.lowercase()}"
     }
-    var showSortMenu by remember { mutableStateOf(false) }
-    var showBlockConfirmDialog by remember { mutableStateOf(false) }
-    var showEditDialog by remember { mutableStateOf(false) }
-    var showBgGradientDialog by remember { mutableStateOf(false) }
+    val baseCache = remember(screenKey) { viewModel.getStudioScreenCache(screenKey) }
+    val initialCache = remember(effectiveCacheKey) { viewModel.getStudioScreenCache(effectiveCacheKey) }
+
+    var currentSort by rememberSaveable(screenKey) {
+        mutableStateOf(
+            baseCache?.sortMode ?: viewModel.getStudioPreferredSortMode(screenKey)
+        )
+    }
+    var showSortMenu by remember(screenKey) { mutableStateOf(false) }
+    var showBlockConfirmDialog by remember(screenKey) { mutableStateOf(false) }
+    var showEditDialog by remember(screenKey) { mutableStateOf(false) }
+    var showBgGradientDialog by remember(screenKey) { mutableStateOf(false) }
 
     var resolvedStudioId by remember(screenKey) {
-        val cachedId = initialCache?.resolvedStudioId.orEmpty()
+        val cachedId = initialCache?.resolvedStudioId.orEmpty().ifBlank { baseCache?.resolvedStudioId.orEmpty() }
         if (cachedId.isNotBlank()) {
             mutableStateOf(cachedId)
         } else {
@@ -198,11 +210,11 @@ fun StudioScreen(
                 !rawId.equals("pornhub", ignoreCase = true) &&
                 !rawId.startsWith("http", ignoreCase = true) &&
                 !rawId.startsWith("studio_", ignoreCase = true) &&
-                (rawId.matches(Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")) || rawId.length >= 32)
+                (rawId.matches(STUDIO_STASH_UUID_REGEX) || rawId.length >= 32)
             mutableStateOf(if (isStashUuid) rawId else "")
         }
     }
-    var resolvedChildIds by remember(screenKey) { mutableStateOf(initialCache?.resolvedChildIds) }
+    var resolvedChildIds by remember(screenKey) { mutableStateOf(initialCache?.resolvedChildIds ?: baseCache?.resolvedChildIds) }
     val isStashOrJavHierarchyEligible = remember(displayStudioTitle, studioId) {
         val rawId = studioId?.trim().orEmpty()
         !displayStudioTitle.equals("SexMex", ignoreCase = true) &&
@@ -210,10 +222,10 @@ fun StudioScreen(
             !rawId.equals("pornhub", ignoreCase = true) &&
             !rawId.equals("xhamster", ignoreCase = true)
     }
-    var parentStudioId by remember(screenKey) { mutableStateOf(initialCache?.parentStudioId) }
-    var parentStudioName by remember(screenKey) { mutableStateOf(initialCache?.parentStudioName) }
-    var parentStudioLogoUrl by remember(screenKey) { mutableStateOf(initialCache?.parentStudioLogoUrl) }
-    var subStudiosList by remember(screenKey) { mutableStateOf(initialCache?.subStudios ?: emptyList()) }
+    var parentStudioId by remember(screenKey) { mutableStateOf(initialCache?.parentStudioId ?: baseCache?.parentStudioId) }
+    var parentStudioName by remember(screenKey) { mutableStateOf(initialCache?.parentStudioName ?: baseCache?.parentStudioName) }
+    var parentStudioLogoUrl by remember(screenKey) { mutableStateOf(initialCache?.parentStudioLogoUrl ?: baseCache?.parentStudioLogoUrl) }
+    var subStudiosList by remember(screenKey) { mutableStateOf(initialCache?.subStudios ?: baseCache?.subStudios ?: emptyList()) }
     val visibleSubStudios = remember(
         subStudiosList,
         settings.enableStudioFilter,
@@ -222,6 +234,20 @@ fun StudioScreen(
     ) {
         subStudiosList.filterNot { sub ->
             viewModel.isStudioBlocked(sub.id, sub.name, settings)
+        }
+    }
+    val blockedChildStudioIds = remember(
+        subStudiosList,
+        settings.enableStudioFilter,
+        settings.blockedStudioIds,
+        settings.blockedStudioNames
+    ) {
+        if (!settings.enableStudioFilter) {
+            emptySet()
+        } else {
+            subStudiosList
+                .filter { viewModel.isStudioBlocked(it.id, it.name, settings) }
+                .mapTo(HashSet()) { it.id }
         }
     }
 
@@ -237,13 +263,25 @@ fun StudioScreen(
             }
         )
     }
-    var isLoading by remember(screenKey) { mutableStateOf(initialCache == null || scenes.isEmpty()) }
+    var isLoading by remember(screenKey) {
+        mutableStateOf(initialCache == null || (!initialCache.hasLoadedSuccessfully && scenes.isEmpty()))
+    }
     var isLoadingMore by remember(screenKey) { mutableStateOf(false) }
     var isFetchingPage by remember(screenKey) { mutableStateOf(false) }
+    var activeLoadJob by remember(screenKey) { mutableStateOf<Job?>(null) }
+    var activeRequestToken by remember(screenKey) { mutableIntStateOf(0) }
     var currentPage by remember(screenKey) { mutableIntStateOf(initialCache?.currentPage ?: 1) }
     var canLoadMore by remember(screenKey) { mutableStateOf(initialCache?.canLoadMore ?: false) }
     var errorMessage by remember(screenKey) { mutableStateOf<String?>(null) }
-    var sexMexNextPageUrl by remember(screenKey) { mutableStateOf(initialCache?.sexMexNextPageUrl) }
+    var resolvedLogoUrl by remember(screenKey) { mutableStateOf<String?>(null) }
+    var isResolvingLogo by remember(screenKey) { mutableStateOf(false) }
+
+    DisposableEffect(screenKey) {
+        onDispose {
+            activeLoadJob?.cancel()
+            activeLoadJob = null
+        }
+    }
 
     com.example.ui.components.SafeScreenBackHandler {
         com.example.ui.components.handleScreenBack(
@@ -268,25 +306,26 @@ fun StudioScreen(
     }
 
     var lastRequestedNextPage by remember(
-        screenKey,
+        effectiveCacheKey,
         currentSort,
         debouncedPerformerQuery,
+        settings.blockMalePerformers,
         effectiveHideCompilations,
         effectiveHideStashCompilations,
         effectiveHideVr,
         effectiveHideUpcoming,
         currentStudioFilterSignature
     ) {
-        mutableIntStateOf(initialCache?.currentPage ?: 1)
+        mutableIntStateOf(viewModel.getStudioScreenCache(effectiveCacheKey)?.currentPage ?: 1)
     }
 
-    suspend fun loadPage(startPage: Int, append: Boolean) {
-        if (isFetchingPage) return
+    suspend fun loadPage(startPage: Int, append: Boolean, requestToken: Int) {
         val apiKey = if (effectiveIsJavStash) {
             settings.javstashApiKey.ifBlank { TestDefaults.JAVSTASH_KEY }
         } else {
             settings.stashDbApiKey.ifBlank { TestDefaults.STASHDB_KEY }
         }
+        var appendFailed = false
         isFetchingPage = true
         if (append) {
             isLoadingMore = true
@@ -304,6 +343,8 @@ fun StudioScreen(
                     apiKey = apiKey,
                     isJavStash = effectiveIsJavStash
                 ).getOrNull()
+                currentCoroutineContext().ensureActive()
+                if (requestToken != activeRequestToken) return
                 val matched = studiosRes?.firstOrNull {
                     it.name.equals(studioName.trim(), ignoreCase = true)
                 } ?: studiosRes?.firstOrNull()
@@ -311,6 +352,9 @@ fun StudioScreen(
                     targetId = matched.id
                     resolvedStudioId = matched.id
                     resolvedChildIds = matched.childIds
+                    if (resolvedLogoUrl.isNullOrBlank() && !matched.logoUrl.isNullOrBlank()) {
+                        resolvedLogoUrl = matched.logoUrl
+                    }
                 }
             }
 
@@ -328,9 +372,12 @@ fun StudioScreen(
                     effectiveHideUpcoming ||
                     hasStudioFilter
                 ) 1 else 0
-                val localPerfQuery = performerSearchQuery.trim().lowercase()
+                val localPerfQuery = performerSearchQuery.trim()
 
                 while (true) {
+                    currentCoroutineContext().ensureActive()
+                    if (requestToken != activeRequestToken) return
+
                     val res = StashDbApiService.queryStudioScenesWithPerformerFilter(
                         studioId = targetId,
                         performerQuery = debouncedPerformerQuery,
@@ -340,8 +387,12 @@ fun StudioScreen(
                         providedChildIds = resolvedChildIds,
                         blockMalePerformers = settings.blockMalePerformers,
                         sortMode = currentSort,
-                        isJavStash = effectiveIsJavStash
+                        isJavStash = effectiveIsJavStash,
+                        excludedStudioIds = blockedChildStudioIds
                     )
+                    currentCoroutineContext().ensureActive()
+                    if (requestToken != activeRequestToken) return
+
                     val queryResult = res.getOrNull()
                     if (queryResult != null) {
                         val rawFetched = queryResult.scenes
@@ -366,43 +417,50 @@ fun StudioScreen(
                         } else {
                             fetched
                         }
-                        val updatedCanLoadMore = rawFetched.isNotEmpty() &&
-                            (pageToFetch * 24 < queryResult.count || rawFetched.size >= 24)
+                        val rawSize = queryResult.rawFetchedCount
+                        val updatedCanLoadMore = rawSize > 0 &&
+                            (pageToFetch * 24 < queryResult.count || rawSize >= 24)
                         rawScenes = accumulatedRawScenes
                         scenes = accumulatedScenes
                         currentPage = pageToFetch
                         lastRequestedNextPage = pageToFetch
                         canLoadMore = updatedCanLoadMore
+                        val storedRawScenes = if (accumulatedScenes.size == accumulatedRawScenes.size) {
+                            emptyList()
+                        } else {
+                            accumulatedRawScenes
+                        }
                         viewModel.putStudioScreenCache(
-                            screenKey,
+                            effectiveCacheKey,
                             MainViewModel.StudioScreenCacheEntry(
                                 resolvedStudioId = targetId,
                                 resolvedChildIds = resolvedChildIds,
                                 scenes = accumulatedScenes,
-                                rawScenes = accumulatedRawScenes,
+                                rawScenes = storedRawScenes,
                                 currentPage = pageToFetch,
                                 canLoadMore = updatedCanLoadMore,
-                                sexMexNextPageUrl = sexMexNextPageUrl,
                                 sortMode = currentSort,
                                 performerQuery = debouncedPerformerQuery,
                                 blockMalePerformers = settings.blockMalePerformers,
                                 hideCompilations = effectiveHideCompilations,
-                                hideStashCompilations = settings.hideStashCompilations,
+                                hideStashCompilations = effectiveHideStashCompilations,
                                 hideVr = effectiveHideVr,
                                 hideUpcoming = effectiveHideUpcoming,
                                 studioFilterSignature = currentStudioFilterSignature,
                                 parentStudioId = parentStudioId,
                                 parentStudioName = parentStudioName,
                                 parentStudioLogoUrl = parentStudioLogoUrl,
-                                subStudios = subStudiosList
+                                subStudios = subStudiosList,
+                                isJavStash = effectiveIsJavStash,
+                                hasLoadedSuccessfully = true
                             )
                         )
 
                         val visibleAccumulatedCount = accumulatedScenes.count { scene ->
                             val matchesPerf = localPerfQuery.isEmpty() ||
                                 (if (settings.blockMalePerformers) scene.femalePerformers else scene.allPerformers.ifEmpty { scene.femalePerformers })
-                                    .any { it.name.lowercase().contains(localPerfQuery) } ||
-                                scene.title.lowercase().contains(localPerfQuery)
+                                    .any { it.name.contains(localPerfQuery, ignoreCase = true) } ||
+                                scene.title.contains(localPerfQuery, ignoreCase = true)
                             val matchesComp = !effectiveHideCompilations || !StashDbApiService.isCompilationScene(scene)
                             val matchesStashComp = !effectiveHideStashCompilations || !StashDbApiService.isStashDbCompilationTitleScene(scene)
                             val matchesVr = !effectiveHideVr || !StashDbApiService.isVrScene(scene)
@@ -428,7 +486,9 @@ fun StudioScreen(
                             break
                         }
                     } else {
-                        if (!append && extraPagesFetched == 0) {
+                        if (append) {
+                            appendFailed = true
+                        } else if (extraPagesFetched == 0) {
                             errorMessage = res.exceptionOrNull()?.message ?: "Failed to load studio scenes"
                             scenes = emptyList()
                             canLoadMore = false
@@ -444,17 +504,30 @@ fun StudioScreen(
                 }
             }
         } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) throw e
-            if (!append) {
+            if (e is CancellationException) throw e
+            if (append) {
+                appendFailed = true
+            } else if (requestToken == activeRequestToken) {
                 errorMessage = e.message ?: "Failed to load studio scenes"
             }
         } finally {
-            if (lastRequestedNextPage > currentPage) {
-                lastRequestedNextPage = currentPage
+            if (requestToken == activeRequestToken) {
+                if (!appendFailed && lastRequestedNextPage > currentPage) {
+                    lastRequestedNextPage = currentPage
+                }
+                isLoading = false
+                isLoadingMore = false
+                isFetchingPage = false
             }
-            isLoading = false
-            isLoadingMore = false
-            isFetchingPage = false
+        }
+    }
+
+    fun triggerReload() {
+        activeLoadJob?.cancel()
+        val token = activeRequestToken + 1
+        activeRequestToken = token
+        activeLoadJob = coroutineScope.launch {
+            loadPage(startPage = 1, append = false, requestToken = token)
         }
     }
 
@@ -475,32 +548,58 @@ fun StudioScreen(
     }
 
     LaunchedEffect(
-        screenKey,
+        effectiveCacheKey,
         currentSort,
         debouncedPerformerQuery,
         settings.blockMalePerformers,
         effectiveHideCompilations,
-        settings.hideStashCompilations,
+        effectiveHideStashCompilations,
         effectiveHideVr,
         effectiveHideUpcoming,
         currentStudioFilterSignature
     ) {
-        val latestCache = viewModel.getStudioScreenCache(screenKey)
+        val latestCache = viewModel.getStudioScreenCache(effectiveCacheKey)
         val isCacheValid = latestCache != null &&
-            latestCache.scenes.isNotEmpty() &&
+            (latestCache.hasLoadedSuccessfully || latestCache.scenes.isNotEmpty()) &&
             latestCache.sortMode == currentSort &&
             latestCache.performerQuery == debouncedPerformerQuery &&
             latestCache.blockMalePerformers == settings.blockMalePerformers &&
             latestCache.hideCompilations == effectiveHideCompilations &&
-            latestCache.hideStashCompilations == settings.hideStashCompilations &&
+            latestCache.hideStashCompilations == effectiveHideStashCompilations &&
             latestCache.hideVr == effectiveHideVr &&
             latestCache.hideUpcoming == effectiveHideUpcoming &&
             latestCache.studioFilterSignature == currentStudioFilterSignature
-        if (!isCacheValid) {
-            com.example.ui.components.awaitScreenTransitionSettled(transitionSettledState)
-            coroutineScope.launch {
-                loadPage(startPage = 1, append = false)
+        if (isCacheValid && latestCache != null) {
+            activeLoadJob?.cancel()
+            activeLoadJob = null
+            activeRequestToken++
+            isFetchingPage = false
+            isLoadingMore = false
+            isLoading = false
+            errorMessage = null
+            val baseRaw = latestCache.rawScenes.ifEmpty { latestCache.scenes }
+            rawScenes = baseRaw
+            scenes = latestCache.scenes
+            currentPage = latestCache.currentPage
+            lastRequestedNextPage = latestCache.currentPage
+            canLoadMore = latestCache.canLoadMore
+            if (resolvedStudioId.isBlank() && latestCache.resolvedStudioId.isNotBlank()) {
+                resolvedStudioId = latestCache.resolvedStudioId
             }
+            if (resolvedChildIds == null && latestCache.resolvedChildIds != null) {
+                resolvedChildIds = latestCache.resolvedChildIds
+            }
+            if (parentStudioName == null && latestCache.parentStudioName != null) {
+                parentStudioId = latestCache.parentStudioId
+                parentStudioName = latestCache.parentStudioName
+                parentStudioLogoUrl = latestCache.parentStudioLogoUrl
+            }
+            if (subStudiosList.isEmpty() && latestCache.subStudios.isNotEmpty()) {
+                subStudiosList = latestCache.subStudios
+            }
+        } else {
+            com.example.ui.components.awaitScreenTransitionSettled(transitionSettledState)
+            triggerReload()
         }
     }
 
@@ -514,22 +613,27 @@ fun StudioScreen(
             if (resolvedChildIds == null && details.childIds.isNotEmpty()) {
                 resolvedChildIds = details.childIds
             }
+            if (resolvedLogoUrl.isNullOrBlank() && !details.logoUrl.isNullOrBlank()) {
+                resolvedLogoUrl = details.logoUrl
+            }
             parentStudioId = details.parentId
             parentStudioName = details.parentName
             parentStudioLogoUrl = details.parentLogoUrl
             subStudiosList = details.childStudios
-            viewModel.getStudioScreenCache(screenKey)?.let { cached ->
-                viewModel.putStudioScreenCache(
-                    screenKey,
-                    cached.copy(
-                        resolvedStudioId = cached.resolvedStudioId.ifBlank { details.id },
-                        resolvedChildIds = cached.resolvedChildIds ?: details.childIds,
-                        parentStudioId = details.parentId,
-                        parentStudioName = details.parentName,
-                        parentStudioLogoUrl = details.parentLogoUrl,
-                        subStudios = details.childStudios
+            listOf(screenKey, effectiveCacheKey).distinct().forEach { cacheKey ->
+                viewModel.getStudioScreenCache(cacheKey)?.let { cached ->
+                    viewModel.putStudioScreenCache(
+                        cacheKey,
+                        cached.copy(
+                            resolvedStudioId = cached.resolvedStudioId.ifBlank { details.id },
+                            resolvedChildIds = cached.resolvedChildIds ?: details.childIds,
+                            parentStudioId = details.parentId,
+                            parentStudioName = details.parentName,
+                            parentStudioLogoUrl = details.parentLogoUrl,
+                            subStudios = details.childStudios
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -576,7 +680,7 @@ fun StudioScreen(
         settings.blockedStudioNames,
         settings.blockedStudioIds
     ) {
-        val q = performerSearchQuery.trim().lowercase()
+        val q = performerSearchQuery.trim()
         val filtered = scenes.filter { scene ->
             val isAllowedStudio = !viewModel.isStudioBlocked(scene.studioId, scene.studioName, settings) &&
                 !viewModel.isStudioBlocked(scene.parentStudioId, scene.parentStudioName, settings)
@@ -590,8 +694,8 @@ fun StudioScreen(
                 } else {
                     scene.allPerformers.ifEmpty { scene.femalePerformers }
                 }
-                searchablePerformers.any { it.name.lowercase().contains(q) } ||
-                    scene.title.lowercase().contains(q)
+                searchablePerformers.any { it.name.contains(q, ignoreCase = true) } ||
+                    scene.title.contains(q, ignoreCase = true)
             }
             isAllowedStudio && matchesComp && matchesStashComp && matchesVr && matchesUpcoming && matchesPerformer
         }
@@ -609,13 +713,14 @@ fun StudioScreen(
     val gridState = com.example.ui.components.rememberRestorableLazyGridState(
         scrollKey = scrollKey,
         viewModel = viewModel,
-        itemCount = displayedScenes.size,
+        itemCount = displayedScenes.size + 1,
         isLoading = isLoading,
         isSearchActive = performerSearchQuery.isNotBlank(),
         resetKey = listOf(
             currentSort,
             settings.blockMalePerformers,
             effectiveHideCompilations,
+            effectiveHideStashCompilations,
             effectiveHideVr,
             effectiveHideUpcoming,
             currentStudioFilterSignature
@@ -625,6 +730,9 @@ fun StudioScreen(
     LaunchedEffect(gridState.isScrollInProgress) {
         if (gridState.isScrollInProgress) {
             focusManager.clearFocus()
+            if (!isFetchingPage && lastRequestedNextPage > currentPage) {
+                lastRequestedNextPage = currentPage
+            }
         }
     }
 
@@ -632,12 +740,15 @@ fun StudioScreen(
     // in coroutineScope so setting isLoadingMore/isFetchingPage never cancels the in-flight request.
     LaunchedEffect(
         gridState,
-        screenKey,
+        effectiveCacheKey,
         currentSort,
         debouncedPerformerQuery,
+        settings.blockMalePerformers,
         effectiveHideCompilations,
+        effectiveHideStashCompilations,
         effectiveHideVr,
-        effectiveHideUpcoming
+        effectiveHideUpcoming,
+        currentStudioFilterSignature
     ) {
         snapshotFlow {
             val visibleSceneItems = gridState.layoutInfo.visibleItemsInfo.filter { info ->
@@ -660,10 +771,12 @@ fun StudioScreen(
                 lastRequestedNextPage < nextPage
             if (shouldFetchNext) nextPage else null
         }.distinctUntilChanged().collect { nextPageToLoad ->
-            if (nextPageToLoad != null && !isFetchingPage && lastRequestedNextPage < nextPageToLoad) {
+            if (nextPageToLoad != null && !isFetchingPage && lastRequestedNextPage < nextPageToLoad && activeLoadJob?.isActive != true) {
                 lastRequestedNextPage = nextPageToLoad
-                coroutineScope.launch {
-                    loadPage(startPage = nextPageToLoad, append = true)
+                val token = activeRequestToken + 1
+                activeRequestToken = token
+                activeLoadJob = coroutineScope.launch {
+                    loadPage(startPage = nextPageToLoad, append = true, requestToken = token)
                 }
             }
         }
@@ -694,8 +807,6 @@ fun StudioScreen(
                 null
             }
     }
-    var resolvedLogoUrl by remember(screenKey) { mutableStateOf<String?>(null) }
-    var isResolvingLogo by remember(screenKey) { mutableStateOf(false) }
 
     LaunchedEffect(screenKey, displayStudioTitle, effectiveIsJavStash, immediateLogoUrl) {
         if (immediateLogoUrl.isNullOrBlank() && displayStudioTitle.isNotBlank()) {
@@ -915,14 +1026,18 @@ fun StudioScreen(
                                 )
                             }
                         },
-                        onLogoClick = { showEditDialog = true },
+                        onLogoClick = { showBlockConfirmDialog = true },
                         onLogoLongClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             showBgGradientDialog = true
                         },
                         onNameLongClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            showBlockConfirmDialog = true
+                            com.example.ui.components.copyProfileNameToClipboard(
+                                context = context,
+                                haptic = haptic,
+                                label = "Studio Name",
+                                rawName = effectiveStudioTitle
+                            )
                         },
                         onHeartClick = onToggleFavoriteStudio,
                         modifier = Modifier
@@ -957,9 +1072,7 @@ fun StudioScreen(
                                 }
                             } else {
                                 TextButton(
-                                    onClick = {
-                                        coroutineScope.launch { loadPage(startPage = 1, append = false) }
-                                    }
+                                    onClick = { triggerReload() }
                                 ) {
                                     Text("Retry", color = accent, fontWeight = FontWeight.Bold)
                                 }
@@ -1054,7 +1167,10 @@ fun StudioScreen(
                                         viewModel.openHomeCatalogActor(scene, perf)
                                     },
                                     onStudioClick = {
-                                        if (!scene.studioName.isNullOrBlank() && !scene.studioName.equals(studioName, ignoreCase = true)) {
+                                        if (!scene.studioName.isNullOrBlank() &&
+                                            !scene.studioName.equals(effectiveStudioTitle, ignoreCase = true) &&
+                                            !scene.studioName.equals(studioName, ignoreCase = true)
+                                        ) {
                                             viewModel.openHomeCatalogStudio(scene)
                                         }
                                     },
@@ -1126,9 +1242,7 @@ fun StudioScreen(
 
     if (showEditDialog) {
         val currentSavedEntity = matchedStudioEntity
-        val targetEntity = currentSavedEntity?.let {
-            if (it.logoBgColor.isNullOrBlank() && manualBgHex != null) it.copy(logoBgColor = manualBgHex) else it
-        } ?: remember(
+        val fallbackDraftEntity = remember(
             studioId,
             resolvedStudioId,
             displayStudioTitle,
@@ -1153,6 +1267,9 @@ fun StudioScreen(
                 isJavStash = effectiveIsJavStash
             )
         }
+        val targetEntity = currentSavedEntity?.let {
+            if (it.logoBgColor.isNullOrBlank() && manualBgHex != null) it.copy(logoBgColor = manualBgHex) else it
+        } ?: fallbackDraftEntity
         StudioDetailsDialog(
             studio = targetEntity,
             existingNames = allStudios.map { it.name },
@@ -1359,7 +1476,7 @@ internal fun StudioProfileHeader(
                                 .size(256, 256)
                                 .precision(coil.size.Precision.INEXACT)
                                 .allowHardware(true)
-                                .memoryCacheKey(cleanUrl)
+                                .memoryCacheKey("${cleanUrl}_256")
                                 .diskCacheKey(cleanUrl)
                                 .crossfade(false)
                                 .build()
@@ -1379,13 +1496,12 @@ internal fun StudioProfileHeader(
                         )
 
                         if (logoReveal.alpha < 0.99f && !isPainterError) {
-                            val shimmerBrush = ShimmerBrush(targetValue = 900f)
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .graphicsLayer { alpha = (1f - logoReveal.alpha).coerceIn(0f, 1f) }
                                     .background(palette.cardBg)
-                                    .background(shimmerBrush)
+                                    .sharedShimmerBackground()
                             )
                         }
 
@@ -1433,12 +1549,11 @@ internal fun StudioProfileHeader(
                     }
 
                     isResolvingLogo -> {
-                        val shimmerBrush = ShimmerBrush(targetValue = 900f)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .background(palette.cardBg)
-                                .background(shimmerBrush)
+                                .sharedShimmerBackground()
                         )
                     }
 
@@ -1482,16 +1597,16 @@ internal fun StudioProfileHeader(
             val cleanParentName = parentStudioName?.trim().orEmpty()
             val hasParentStudio = cleanParentName.isNotEmpty()
             val hasSubStudios = subStudiosCount > 0
-            var stableParentName by remember { mutableStateOf(cleanParentName) }
+            var stableParentName by remember(displayName) { mutableStateOf(cleanParentName) }
             if (cleanParentName.isNotEmpty()) {
                 stableParentName = cleanParentName
             }
-            var stableSubStudiosCount by remember { mutableIntStateOf(subStudiosCount) }
+            var stableSubStudiosCount by remember(displayName) { mutableIntStateOf(subStudiosCount) }
             if (subStudiosCount > 0) {
                 stableSubStudiosCount = subStudiosCount
             }
 
-            val fixedInfoHeight = (76f * density.fontScale.coerceIn(1f, 1.35f)).dp
+            val fixedInfoHeight = (76f * density.fontScale.coerceIn(1f, 2.0f)).dp
             val arrowCircleBg = if (isLight) {
                 Color.Black.copy(alpha = 0.06f)
             } else {

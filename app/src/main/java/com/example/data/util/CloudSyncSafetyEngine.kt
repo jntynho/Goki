@@ -853,16 +853,8 @@ object CloudSyncSafetyEngine {
             // Preserve catalog ordering, disabled catalogs, studio logos & card depth configs cleanly
             catalogOrder = mergedCatalogOrder,
             disabledCatalogIds = mergedDisabledCatalogs,
-            studioLogoConfigsJson = if (preferCloudSettings) {
-                primary.studioLogoConfigsJson.trim().ifBlank { "{}" }
-            } else {
-                mergeJsonObjectStrings(primary.studioLogoConfigsJson, secondary.studioLogoConfigsJson)
-            },
-            customCatalogNamesJson = if (preferCloudSettings) {
-                primary.customCatalogNamesJson.trim().ifBlank { "{}" }
-            } else {
-                mergeJsonObjectStrings(primary.customCatalogNamesJson, secondary.customCatalogNamesJson)
-            },
+            studioLogoConfigsJson = mergeJsonObjectStrings(primary.studioLogoConfigsJson, secondary.studioLogoConfigsJson),
+            customCatalogNamesJson = mergeJsonObjectStrings(primary.customCatalogNamesJson, secondary.customCatalogNamesJson),
             cardDepthConfigJson = mergeJsonObjectStrings(primary.cardDepthConfigJson, secondary.cardDepthConfigJson),
             // Preserve blocked studios union so filters never silently disappear
             blockedStudioNames = (primary.blockedStudioNames + secondary.blockedStudioNames).distinct(),
@@ -936,6 +928,23 @@ object CloudSyncSafetyEngine {
             }
         }
 
+        val mergedPhProfileSorts = LinkedHashMap<String, String>()
+        mergedPhProfileSorts.putAll(secondary.perPornhubProfileSortModes)
+        mergedPhProfileSorts.putAll(primary.perPornhubProfileSortModes)
+
+        val mergedXhProfileSorts = LinkedHashMap<String, String>()
+        mergedXhProfileSorts.putAll(secondary.perXhamsterProfileSortModes)
+        mergedXhProfileSorts.putAll(primary.perXhamsterProfileSortModes)
+
+        val mergedXhProfileQualities = LinkedHashMap<String, String>()
+        mergedXhProfileQualities.putAll(secondary.perXhamsterProfileQualityFilters)
+        mergedXhProfileQualities.putAll(primary.perXhamsterProfileQualityFilters)
+
+        val mergedDeletedCatalogs = (primary.deletedCatalogIds + secondary.deletedCatalogIds)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
         return VaultUiPreferences(
             javHideCompilations = if (primary.javHideCompilations != def.javHideCompilations) primary.javHideCompilations else secondary.javHideCompilations,
             javHideVr = if (primary.javHideVr != def.javHideVr) primary.javHideVr else secondary.javHideVr,
@@ -950,7 +959,11 @@ object CloudSyncSafetyEngine {
             savedCreatorsSortOption = pickStr(primary.savedCreatorsSortOption, secondary.savedCreatorsSortOption, def.savedCreatorsSortOption),
             pawchiveSavedSortOption = pickStr(primary.pawchiveSavedSortOption, secondary.pawchiveSavedSortOption, def.pawchiveSavedSortOption),
             customPornhubCatalogues = mergedPhCatalogues.values.toList(),
-            customXhamsterCatalogues = mergedXhCatalogues.values.toList()
+            customXhamsterCatalogues = mergedXhCatalogues.values.toList(),
+            deletedCatalogIds = mergedDeletedCatalogs,
+            perPornhubProfileSortModes = mergedPhProfileSorts,
+            perXhamsterProfileSortModes = mergedXhProfileSorts,
+            perXhamsterProfileQualityFilters = mergedXhProfileQualities
         )
     }
 }
@@ -960,9 +973,18 @@ object CloudSyncSafetyEngine {
  * Retains up to 8 compressed backup restore points so accidental overwrites or restores remain 100% reversible.
  */
 object VaultSnapshotStore {
-    private const val FILE_NAME = "vault_snapshots_v1.json"
+    private const val LEGACY_FILE_NAME = "vault_snapshots_v1.json"
+    private const val FILE_NAME_GZ = "vault_snapshots_v1.json.gz"
     private const val MAX_SNAPSHOTS = 8
     private val ioLock = Any()
+
+    private fun dedupeKey(entry: VaultSnapshotEntry): String {
+        return if (entry.payloadHash.isNotBlank()) {
+            "${entry.payloadHash}_${entry.userId}"
+        } else {
+            entry.id
+        }
+    }
 
     fun saveSnapshot(
         context: Context,
@@ -986,12 +1008,16 @@ object VaultSnapshotStore {
         val cleanUid = userId.trim()
         val existing = loadAllInternal(context).toMutableList()
 
-        // Skip duplicate consecutive snapshot with identical hash for the same source + userId
-        val duplicateIndex = existing.indexOfFirst {
-            it.payloadHash == payloadHash &&
-                it.userId == cleanUid &&
-                it.reason == reason &&
-                it.source == source
+        // Skip duplicate snapshots with identical payloadHash for the same user (regardless of LOCAL/CLOUD source)
+        val duplicateIndex = if (payloadHash.isNotBlank()) {
+            existing.indexOfFirst { it.payloadHash == payloadHash && it.userId == cleanUid }
+        } else {
+            existing.indexOfFirst {
+                it.payloadHash == payloadHash &&
+                    it.userId == cleanUid &&
+                    it.reason == reason &&
+                    it.source == source
+            }
         }
         if (duplicateIndex >= 0) {
             existing.removeAt(duplicateIndex)
@@ -1017,7 +1043,7 @@ object VaultSnapshotStore {
         existing.add(0, entry)
         val trimmed = existing
             .sortedByDescending { it.createdAtMs }
-            .distinctBy { "${it.payloadHash}_${it.userId}_${it.source}" }
+            .distinctBy(::dedupeKey)
             .take(MAX_SNAPSHOTS)
 
         writeAllInternal(context, trimmed)
@@ -1062,7 +1088,7 @@ object VaultSnapshotStore {
         }
         val trimmed = existing
             .sortedByDescending { it.createdAtMs }
-            .distinctBy { "${it.payloadHash}_${it.userId}_${it.source}" }
+            .distinctBy(::dedupeKey)
             .take(MAX_SNAPSHOTS)
         writeAllInternal(context, trimmed)
         filterForUser(trimmed, cleanUid)
@@ -1084,7 +1110,8 @@ object VaultSnapshotStore {
 
     fun clearAll(context: Context) = synchronized(ioLock) {
         runCatching {
-            File(context.filesDir, FILE_NAME).delete()
+            File(context.filesDir, FILE_NAME_GZ).delete()
+            File(context.filesDir, LEGACY_FILE_NAME).delete()
         }
     }
 
@@ -1095,9 +1122,17 @@ object VaultSnapshotStore {
 
     private fun loadAllInternal(context: Context): List<VaultSnapshotEntry> {
         return try {
-            val file = File(context.filesDir, FILE_NAME)
-            if (!file.exists()) return emptyList()
-            val raw = file.readText(Charsets.UTF_8)
+            val gzFile = File(context.filesDir, FILE_NAME_GZ)
+            val legacyFile = File(context.filesDir, LEGACY_FILE_NAME)
+            val raw: String = when {
+                gzFile.exists() -> {
+                    java.util.zip.GZIPInputStream(gzFile.inputStream().buffered()).use { gis ->
+                        gis.bufferedReader(Charsets.UTF_8).readText()
+                    }
+                }
+                legacyFile.exists() -> legacyFile.readText(Charsets.UTF_8)
+                else -> return emptyList()
+            }
             if (raw.isBlank()) return emptyList()
             val arr = JSONArray(raw)
             val list = ArrayList<VaultSnapshotEntry>(arr.length())
@@ -1153,7 +1188,14 @@ object VaultSnapshotStore {
                     }
                 )
             }
-            File(context.filesDir, FILE_NAME).writeText(arr.toString(), Charsets.UTF_8)
+            val gzFile = File(context.filesDir, FILE_NAME_GZ)
+            java.util.zip.GZIPOutputStream(gzFile.outputStream().buffered()).use { gos ->
+                gos.write(arr.toString().toByteArray(Charsets.UTF_8))
+            }
+            val legacyFile = File(context.filesDir, LEGACY_FILE_NAME)
+            if (legacyFile.exists()) {
+                legacyFile.delete()
+            }
         } catch (_: Exception) {
         }
     }

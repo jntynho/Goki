@@ -48,6 +48,87 @@ object GoogleTranslateService {
     @Volatile
     private var cachedLanguageCatalog: List<AppLanguageOption>? = null
 
+    private fun normalizeLanguageCode(code: String?): String {
+        val raw = code?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return when (raw) {
+            "" -> "en"
+            "iw" -> "he"
+            "in" -> "id"
+            "ji" -> "yi"
+            else -> raw
+        }
+    }
+
+    private fun buildLanguageOption(
+        normalizedCode: String,
+        isSystemLocale: Boolean
+    ): AppLanguageOption? {
+        if (normalizedCode.length !in 2..3 || normalizedCode == "und" || normalizedCode == "root") {
+            return null
+        }
+        val canonicalLocale = Locale.forLanguageTag(normalizedCode)
+        val englishName = canonicalLocale.getDisplayLanguage(Locale.ENGLISH)
+            .trim()
+            .replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ENGLISH) else it.toString() }
+        if (englishName.isBlank() || englishName.equals(normalizedCode, ignoreCase = true)) {
+            return null
+        }
+        val nativeName = canonicalLocale.getDisplayLanguage(canonicalLocale)
+            .trim()
+            .replaceFirstChar { if (it.isLowerCase()) it.titlecase(canonicalLocale) else it.toString() }
+        val badge = normalizedCode.take(2).uppercase(Locale.ENGLISH)
+        return AppLanguageOption(
+            code = normalizedCode,
+            englishName = englishName,
+            nativeName = nativeName,
+            badge = badge,
+            isSystemLocale = isSystemLocale
+        )
+    }
+
+    private fun collectDeviceLanguageCodes(): LinkedHashSet<String> {
+        val deviceCodes = LinkedHashSet<String>()
+        runCatching {
+            val localeList = LocaleListCompat.getDefault()
+            for (i in 0 until localeList.size()) {
+                val loc = localeList[i]
+                val lang = normalizeLanguageCode(loc?.language)
+                if (loc?.language?.isNotBlank() == true && lang.length in 2..3 && lang != "und" && lang != "root") {
+                    deviceCodes.add(lang)
+                }
+            }
+        }
+        return deviceCodes
+    }
+
+    /**
+     * Fast, non-blocking initial language list (cached full catalog if warm, or device + popular codes)
+     * so bottom sheets open instantaneously while the full system locale harvest runs off-main.
+     */
+    fun getCachedOrQuickLanguageCatalog(): List<AppLanguageOption> {
+        cachedLanguageCatalog?.let { if (it.isNotEmpty()) return it }
+
+        val deviceCodes = collectDeviceLanguageCodes()
+        val byCode = LinkedHashMap<String, AppLanguageOption>()
+        for (code in deviceCodes) {
+            buildLanguageOption(code, isSystemLocale = true)?.let { byCode.putIfAbsent(it.code, it) }
+        }
+        for (code in POPULAR_LANGUAGE_CODES) {
+            val normalized = normalizeLanguageCode(code)
+            if (!byCode.containsKey(normalized)) {
+                buildLanguageOption(normalized, isSystemLocale = normalized in deviceCodes)?.let {
+                    byCode[it.code] = it
+                }
+            }
+        }
+        val popularIndexMap = POPULAR_LANGUAGE_CODES.withIndex().associate { (idx, code) -> code to idx }
+        return byCode.values.sortedWith(
+            compareBy<AppLanguageOption> { !it.isSystemLocale }
+                .thenBy { popularIndexMap[it.code] ?: Int.MAX_VALUE }
+                .thenBy { it.englishName.lowercase(Locale.ENGLISH) }
+        )
+    }
+
     /**
      * Builds a comprehensive list of languages by harvesting Android's available system locales
      * (`Locale.getAvailableLocales()`) and prioritizing the user's active device languages
@@ -56,92 +137,68 @@ object GoogleTranslateService {
     fun getSystemLanguageCatalog(): List<AppLanguageOption> {
         cachedLanguageCatalog?.let { if (it.isNotEmpty()) return it }
 
-        val deviceCodes = LinkedHashSet<String>()
-        runCatching {
-            val localeList = LocaleListCompat.getDefault()
-            for (i in 0 until localeList.size()) {
-                val loc = localeList[i]
-                val lang = loc?.language?.trim()?.lowercase(Locale.ROOT).orEmpty()
-                if (lang.length in 2..3 && lang != "und") {
-                    deviceCodes.add(lang)
+        synchronized(this) {
+            cachedLanguageCatalog?.let { if (it.isNotEmpty()) return it }
+
+            val deviceCodes = collectDeviceLanguageCodes()
+            val byCode = LinkedHashMap<String, AppLanguageOption>()
+
+            fun registerLocale(locale: Locale) {
+                val rawLang = locale.language?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                if (rawLang.length !in 2..3 || rawLang == "und" || rawLang == "root") return
+                val normalizedCode = normalizeLanguageCode(rawLang)
+                if (byCode.containsKey(normalizedCode)) return
+
+                buildLanguageOption(
+                    normalizedCode = normalizedCode,
+                    isSystemLocale = normalizedCode in deviceCodes
+                )?.let { byCode[normalizedCode] = it }
+            }
+
+            // 1. Register user's phone system languages first
+            for (code in deviceCodes) {
+                registerLocale(Locale.forLanguageTag(code))
+            }
+
+            // 2. Register popular languages so they are always guaranteed to exist
+            for (code in POPULAR_LANGUAGE_CODES) {
+                registerLocale(Locale.forLanguageTag(code))
+            }
+
+            // 3. Harvest all available languages from the Android runtime/device
+            runCatching {
+                for (locale in Locale.getAvailableLocales()) {
+                    registerLocale(locale)
                 }
             }
-        }
 
-        val byCode = LinkedHashMap<String, AppLanguageOption>()
-
-        fun registerLocale(locale: Locale) {
-            val rawLang = locale.language?.trim()?.lowercase(Locale.ROOT).orEmpty()
-            if (rawLang.length !in 2..3 || rawLang == "und" || rawLang == "root") return
-            val normalizedCode = when (rawLang) {
-                "iw" -> "he"
-                "in" -> "id"
-                "ji" -> "yi"
-                else -> rawLang
-            }
-            if (byCode.containsKey(normalizedCode)) return
-
-            val canonicalLocale = Locale.forLanguageTag(normalizedCode)
-            val englishName = canonicalLocale.getDisplayLanguage(Locale.ENGLISH)
-                .trim()
-                .replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ENGLISH) else it.toString() }
-            if (englishName.isBlank() || englishName.equals(normalizedCode, ignoreCase = true)) return
-
-            val nativeName = canonicalLocale.getDisplayLanguage(canonicalLocale)
-                .trim()
-                .replaceFirstChar { if (it.isLowerCase()) it.titlecase(canonicalLocale) else it.toString() }
-
-            val badge = normalizedCode.take(2).uppercase(Locale.ENGLISH)
-            byCode[normalizedCode] = AppLanguageOption(
-                code = normalizedCode,
-                englishName = englishName,
-                nativeName = nativeName,
-                badge = badge,
-                isSystemLocale = normalizedCode in deviceCodes
+            val popularIndexMap = POPULAR_LANGUAGE_CODES.withIndex().associate { (idx, code) -> code to idx }
+            val sorted = byCode.values.sortedWith(
+                compareBy<AppLanguageOption> { !it.isSystemLocale }
+                    .thenBy { popularIndexMap[it.code] ?: Int.MAX_VALUE }
+                    .thenBy { it.englishName.lowercase(Locale.ENGLISH) }
             )
+
+            cachedLanguageCatalog = sorted
+            return sorted
         }
-
-        // 1. Register user's phone system languages first
-        for (code in deviceCodes) {
-            registerLocale(Locale.forLanguageTag(code))
-        }
-
-        // 2. Register popular languages so they are always guaranteed to exist
-        for (code in POPULAR_LANGUAGE_CODES) {
-            registerLocale(Locale.forLanguageTag(code))
-        }
-
-        // 3. Harvest all available languages from the Android runtime/device
-        runCatching {
-            for (locale in Locale.getAvailableLocales()) {
-                registerLocale(locale)
-            }
-        }
-
-        val popularIndexMap = POPULAR_LANGUAGE_CODES.withIndex().associate { (idx, code) -> code to idx }
-        val sorted = byCode.values.sortedWith(
-            compareBy<AppLanguageOption> { !it.isSystemLocale }
-                .thenBy { popularIndexMap[it.code] ?: Int.MAX_VALUE }
-                .thenBy { it.englishName.lowercase(Locale.ENGLISH) }
-        )
-
-        cachedLanguageCatalog = sorted
-        return sorted
     }
 
     fun getLanguageDisplayName(code: String?): String {
-        val clean = code?.trim()?.lowercase(Locale.ROOT)?.ifBlank { "en" } ?: "en"
-        val option = getSystemLanguageCatalog().firstOrNull { it.code.equals(clean, ignoreCase = true) }
-        if (option != null) return option.displayTitle
+        val clean = normalizeLanguageCode(code)
+        val cachedOption = cachedLanguageCatalog?.firstOrNull { it.code.equals(clean, ignoreCase = true) }
+        if (cachedOption != null) return cachedOption.displayTitle
+        buildLanguageOption(clean, isSystemLocale = false)?.let { return it.displayTitle }
         val loc = Locale.forLanguageTag(clean)
         val en = loc.getDisplayLanguage(Locale.ENGLISH).replaceFirstChar { it.uppercase() }
         return en.ifBlank { clean.uppercase(Locale.ENGLISH) }
     }
 
     fun getLanguageShortName(code: String?): String {
-        val clean = code?.trim()?.lowercase(Locale.ROOT)?.ifBlank { "en" } ?: "en"
-        val option = getSystemLanguageCatalog().firstOrNull { it.code.equals(clean, ignoreCase = true) }
-        if (option != null) return option.englishName
+        val clean = normalizeLanguageCode(code)
+        val cachedOption = cachedLanguageCatalog?.firstOrNull { it.code.equals(clean, ignoreCase = true) }
+        if (cachedOption != null) return cachedOption.englishName
+        buildLanguageOption(clean, isSystemLocale = false)?.let { return it.englishName }
         val loc = Locale.forLanguageTag(clean)
         val en = loc.getDisplayLanguage(Locale.ENGLISH).replaceFirstChar { it.uppercase() }
         return en.ifBlank { clean.uppercase(Locale.ENGLISH) }

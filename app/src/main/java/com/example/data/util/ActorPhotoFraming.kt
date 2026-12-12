@@ -58,10 +58,12 @@ object ActorPhotoFraming {
     fun findMatchingNonSexMexActor(
         actors: List<ActorEntity>,
         id: String? = null,
-        name: String? = null
+        name: String? = null,
+        isJavStash: Boolean? = null
     ): ActorEntity? {
-        val standardActors = actors.filterNot {
-            com.example.network.SexMexScraper.isSexMexActorId(it.stashDbId)
+        val standardActors = actors.filter { actor ->
+            !com.example.network.SexMexScraper.isSexMexActorId(actor.stashDbId) &&
+                (isJavStash == null || actor.isJavStash == isJavStash)
         }
         if (standardActors.isEmpty()) return null
         return ActorLookupIndex(standardActors).find(id = id, name = name)

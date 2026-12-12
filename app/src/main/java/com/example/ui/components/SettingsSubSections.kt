@@ -5,12 +5,15 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -33,6 +36,10 @@ import com.example.ui.theme.LocalAccentColor
 import com.example.ui.theme.icons.AppIconRole
 import com.example.ui.theme.icons.AppIconStyle
 import com.example.ui.theme.icons.appIcon
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun SettingsMainMenu(
@@ -324,7 +331,8 @@ fun SettingsDisplaySection(
 
         // 3b. Animation & Navigation Speed Control (in ms)
         val clampedAnimationMs = animationDurationMs.coerceIn(AppMotion.MinDurationMs, AppMotion.MaxDurationMs)
-        val isDefaultAnimationMs = clampedAnimationMs == AppMotion.DefaultNormalDurationMs
+        var draftAnimationMs by remember(clampedAnimationMs) { mutableStateOf(clampedAnimationMs) }
+        val isDefaultAnimationMs = draftAnimationMs == AppMotion.DefaultNormalDurationMs
         Column {
             SettingsSectionHeader(text = "Animation & Navigation")
             GroupedCard {
@@ -370,6 +378,7 @@ fun SettingsDisplaySection(
                                         .clip(CircleShape)
                                         .background(settingsColors.buttonContainer)
                                         .clickable {
+                                            draftAnimationMs = AppMotion.DefaultNormalDurationMs
                                             AppMotion.updateDurationMs(AppMotion.DefaultNormalDurationMs)
                                             onAnimationDurationMsChange(AppMotion.DefaultNormalDurationMs)
                                         }
@@ -389,7 +398,7 @@ fun SettingsDisplaySection(
                             }
 
                             Text(
-                                text = "$clampedAnimationMs ms",
+                                text = "$draftAnimationMs ms",
                                 style = MaterialTheme.typography.labelLarge.copy(
                                     fontWeight = FontWeight.SemiBold,
                                     fontSize = 14.5.sp
@@ -406,13 +415,16 @@ fun SettingsDisplaySection(
                             .padding(horizontal = 2.dp)
                     ) {
                         SmoothFluidSlider(
-                            value = clampedAnimationMs.toFloat(),
+                            value = draftAnimationMs.toFloat(),
                             onValueChange = { rawValue ->
-                                val roundedMs = ((rawValue.toInt() + 5) / 10 * 10)
+                                val roundedMs = ((rawValue.roundToInt() + 5) / 10 * 10)
                                     .coerceIn(AppMotion.MinDurationMs, AppMotion.MaxDurationMs)
+                                draftAnimationMs = roundedMs
                                 AppMotion.updateDurationMs(roundedMs)
-                                if (roundedMs != clampedAnimationMs) {
-                                    onAnimationDurationMsChange(roundedMs)
+                            },
+                            onValueChangeFinished = {
+                                if (draftAnimationMs != clampedAnimationMs) {
+                                    onAnimationDurationMsChange(draftAnimationMs)
                                 }
                             },
                             valueRange = AppMotion.MinDurationMs.toFloat()..AppMotion.MaxDurationMs.toFloat(),
@@ -512,7 +524,7 @@ fun SettingsDisplaySection(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
-                                text = "${(navBarTransparency * 100).toInt()}%",
+                                text = "${(navBarTransparency * 100).roundToInt()}%",
                                 style = MaterialTheme.typography.bodyMedium.copy(
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Medium
@@ -542,11 +554,11 @@ fun SettingsDisplaySection(
                         ) {
                             NavBarSliderItem(
                                 title = "Transparency",
-                                valueDisplay = "${(navBarTransparency * 100).toInt()}%",
+                                formatDisplay = { "${(it * 100).roundToInt()}%" },
                                 icon = appIcon(AppIconRole.OPACITY),
                                 value = navBarTransparency,
                                 valueRange = 0f..1f,
-                                onValueChange = { onNavBarTransparencyChange(it.coerceIn(0f, 1f)) },
+                                onValueChangeFinished = { onNavBarTransparencyChange(it.coerceIn(0f, 1f)) },
                                 testTag = "navbar_transparency_slider",
                                 accent = accent,
                                 settingsColors = settingsColors
@@ -554,11 +566,11 @@ fun SettingsDisplaySection(
 
                             NavBarSliderItem(
                                 title = "Background Blur",
-                                valueDisplay = "$navBarBlurDp dp",
+                                formatDisplay = { "${it.roundToInt()} dp" },
                                 icon = appIcon(AppIconRole.BLUR),
                                 value = navBarBlurDp.toFloat(),
                                 valueRange = 0f..40f,
-                                onValueChange = { onNavBarBlurDpChange(it.toInt().coerceIn(0, 40)) },
+                                onValueChangeFinished = { onNavBarBlurDpChange(it.roundToInt().coerceIn(0, 40)) },
                                 testTag = "navbar_blur_slider",
                                 accent = accent,
                                 settingsColors = settingsColors
@@ -566,11 +578,11 @@ fun SettingsDisplaySection(
 
                             NavBarSliderItem(
                                 title = "Active Tab Blur",
-                                valueDisplay = "$navBarActiveTabBlurDp dp",
+                                formatDisplay = { "${it.roundToInt()} dp" },
                                 icon = appIcon(AppIconRole.BLUR),
                                 value = navBarActiveTabBlurDp.toFloat(),
                                 valueRange = 0f..40f,
-                                onValueChange = { onNavBarActiveTabBlurDpChange(it.toInt().coerceIn(0, 40)) },
+                                onValueChangeFinished = { onNavBarActiveTabBlurDpChange(it.roundToInt().coerceIn(0, 40)) },
                                 testTag = "navbar_active_tab_blur_slider",
                                 accent = accent,
                                 settingsColors = settingsColors
@@ -578,11 +590,11 @@ fun SettingsDisplaySection(
 
                             NavBarSliderItem(
                                 title = "Active Tab Intensity",
-                                valueDisplay = "${(navBarActiveTabIntensity * 100).toInt()}%",
+                                formatDisplay = { "${(it * 100).roundToInt()}%" },
                                 icon = appIcon(AppIconRole.TUNE),
                                 value = navBarActiveTabIntensity,
                                 valueRange = 0f..1f,
-                                onValueChange = { onNavBarActiveTabIntensityChange(it.coerceIn(0f, 1f)) },
+                                onValueChangeFinished = { onNavBarActiveTabIntensityChange(it.coerceIn(0f, 1f)) },
                                 testTag = "navbar_active_tab_intensity_slider",
                                 accent = accent,
                                 settingsColors = settingsColors
@@ -793,6 +805,7 @@ fun SettingsSampleDataSection(
     modifier: Modifier = Modifier,
     sampleDataStatus: String,
     accentColor: Color,
+    isProcessing: Boolean = false,
     onLoadSample: () -> Unit,
     onClearSample: () -> Unit
 ) {
@@ -805,10 +818,20 @@ fun SettingsSampleDataSection(
             SettingsSectionHeader(text = "Sample Dataset")
             GroupedCard {
                 SettingsRow(
-                    title = "Load Sample Dataset",
+                    title = if (isProcessing) "Processing Sample Dataset..." else "Load Sample Dataset",
                     iconRole = AppIconRole.ADD,
-                    trailing = { SettingsNavigationChevron() },
-                    onClick = onLoadSample,
+                    trailing = {
+                        if (isProcessing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = accentColor
+                            )
+                        } else {
+                            SettingsNavigationChevron()
+                        }
+                    },
+                    onClick = if (isProcessing) null else onLoadSample,
                     modifier = Modifier.testTag("sample_data_load_row")
                 )
                 SettingsDivider()
@@ -816,7 +839,7 @@ fun SettingsSampleDataSection(
                     title = "Clear Sample Dataset",
                     iconRole = AppIconRole.DELETE,
                     danger = true,
-                    onClick = onClearSample,
+                    onClick = if (isProcessing) null else onClearSample,
                     modifier = Modifier.testTag("sample_data_clear_row")
                 )
 
@@ -1061,15 +1084,19 @@ fun SettingsNotificationsSection(
 @Composable
 private fun NavBarSliderItem(
     title: String,
-    valueDisplay: String,
+    formatDisplay: (Float) -> String,
     icon: ImageVector,
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
-    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: (Float) -> Unit,
     testTag: String,
     accent: Color,
     settingsColors: SettingsColors
 ) {
+    var draftValue by remember(value) {
+        mutableStateOf(value.coerceIn(valueRange.start, valueRange.endInclusive))
+    }
+
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1100,7 +1127,7 @@ private fun NavBarSliderItem(
             }
 
             Text(
-                text = valueDisplay,
+                text = formatDisplay(draftValue),
                 style = MaterialTheme.typography.labelLarge.copy(
                     fontWeight = FontWeight.Medium,
                     fontSize = 14.sp
@@ -1115,8 +1142,13 @@ private fun NavBarSliderItem(
                 .padding(horizontal = 2.dp)
         ) {
             SmoothFluidSlider(
-                value = value,
-                onValueChange = onValueChange,
+                value = draftValue,
+                onValueChange = { raw ->
+                    draftValue = raw.coerceIn(valueRange.start, valueRange.endInclusive)
+                },
+                onValueChangeFinished = {
+                    onValueChangeFinished(draftValue)
+                },
                 valueRange = valueRange,
                 activeColor = accent,
                 inactiveTrackColor = settingsColors.divider.copy(alpha = 0.25f),
@@ -1270,19 +1302,28 @@ private fun SystemLocalesLanguagePickerDialog(
     dialogTestTag: String
 ) {
     val settingsColors = rememberSettingsColors()
-    val allLanguages = remember { GoogleTranslateService.getSystemLanguageCatalog() }
+    val allLanguages by produceState(
+        initialValue = remember { GoogleTranslateService.getCachedOrQuickLanguageCatalog() }
+    ) {
+        value = withContext(Dispatchers.Default) {
+            GoogleTranslateService.getSystemLanguageCatalog()
+        }
+    }
     var pendingCode by remember(selectedLanguageCode) { mutableStateOf(selectedLanguageCode) }
     var searchQuery by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
 
-    val filteredLanguages = remember(allLanguages, searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) {
-            allLanguages
-        } else {
-            allLanguages.filter { lang ->
-                lang.englishName.lowercase().contains(q) ||
-                    lang.nativeName.lowercase().contains(q) ||
-                    lang.code.lowercase().contains(q)
+    val filteredLanguages by remember(allLanguages) {
+        derivedStateOf {
+            val q = searchQuery.trim().lowercase(Locale.ROOT)
+            if (q.isEmpty()) {
+                allLanguages
+            } else {
+                allLanguages.filter { lang ->
+                    lang.englishName.lowercase(Locale.ROOT).contains(q) ||
+                        lang.nativeName.lowercase(Locale.ROOT).contains(q) ||
+                        lang.code.lowercase(Locale.ROOT).contains(q)
+                }
             }
         }
     }
@@ -1316,7 +1357,7 @@ private fun SystemLocalesLanguagePickerDialog(
                     {
                         IconButton(
                             onClick = { searchQuery = "" },
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(40.dp)
                         ) {
                             Icon(
                                 imageVector = appIcon(AppIconRole.CANCEL_CLOSE),
@@ -1346,11 +1387,16 @@ private fun SystemLocalesLanguagePickerDialog(
                     }
                 } else {
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(max = 320.dp)
                     ) {
-                        items(filteredLanguages, key = { it.code }) { option ->
+                        itemsIndexed(
+                            items = filteredLanguages,
+                            key = { _, option -> option.code },
+                            contentType = { _, _ -> "language_option" }
+                        ) { index, option ->
                             val isSelected = pendingCode.equals(option.code, ignoreCase = true)
                             Row(
                                 modifier = Modifier
@@ -1378,11 +1424,13 @@ private fun SystemLocalesLanguagePickerDialog(
                                     colors = settingsColors
                                 )
                             }
-                            HorizontalDivider(
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                                thickness = 0.8.dp,
-                                color = settingsColors.divider
-                            )
+                            if (index < filteredLanguages.lastIndex) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                    thickness = 0.8.dp,
+                                    color = settingsColors.divider
+                                )
+                            }
                         }
                     }
                 }

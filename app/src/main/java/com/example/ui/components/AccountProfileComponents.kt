@@ -88,6 +88,7 @@ import com.example.util.ProfileImageOptimizer
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private val ACCOUNT_BANNER_HEIGHT = 164.dp
 private val ACCOUNT_AVATAR_SIZE = 72.dp
@@ -583,6 +584,7 @@ fun AccountProfileEditorBottomSheet(
         onDismissRequest = {
             if (!isValidating) onDismiss()
         },
+        dismissEnabled = !isValidating,
         shape = sheetShape,
         containerColor = colors.cardContainer,
         contentColor = colors.textPrimary,
@@ -606,7 +608,6 @@ fun AccountProfileEditorBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .animateContentSize(animationSpec = AppMotion.DefaultIntSizeSpec)
                 .verticalScroll(rememberScrollState())
                 .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
                 .padding(horizontal = 20.dp)
@@ -1486,7 +1487,7 @@ private fun FramingSlidersPanel(
                 modifier = Modifier.weight(1f)
             )
             Text(
-                text = "${posX.toInt()}%",
+                text = "${posX.roundToInt()}%",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.textPrimary,
@@ -1514,7 +1515,7 @@ private fun FramingSlidersPanel(
                 modifier = Modifier.weight(1f)
             )
             Text(
-                text = "${posY.toInt()}%",
+                text = "${posY.roundToInt()}%",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = colors.textPrimary,

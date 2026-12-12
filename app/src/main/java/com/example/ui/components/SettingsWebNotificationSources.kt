@@ -32,6 +32,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -176,8 +177,13 @@ private fun ExpandableWebCatalogueNotificationRow(
         label = "${testTagPrefix}_chevron_rotation"
     )
 
-    val selectedCount = remember(catalogues, enabledCatalogueIds) {
-        catalogues.count { it.id.trim().lowercase(Locale.US) in enabledCatalogueIds }
+    val normalizedEnabledIds = remember(enabledCatalogueIds) {
+        enabledCatalogueIds.mapTo(HashSet(enabledCatalogueIds.size)) {
+            it.trim().lowercase(Locale.US)
+        }
+    }
+    val selectedCount = remember(catalogues, normalizedEnabledIds) {
+        catalogues.count { it.id.trim().lowercase(Locale.US) in normalizedEnabledIds }
     }
     val totalCount = catalogues.size
 
@@ -317,7 +323,7 @@ private fun ExpandableWebCatalogueNotificationRow(
 
                     catalogues.forEachIndexed { index, item ->
                         val normalizedId = item.id.trim().lowercase(Locale.US)
-                        val isCatalogueEnabled = normalizedId in enabledCatalogueIds
+                        val isCatalogueEnabled = normalizedId in normalizedEnabledIds
                         WebNotificationCatalogueSubRow(
                             item = item,
                             platformLabel = title,
@@ -423,6 +429,7 @@ private fun WebCatalogueSmallAvatar(
     settingsColors: SettingsColors
 ) {
     val context = LocalContext.current
+    val avatarSizePx = with(LocalDensity.current) { 32.dp.roundToPx() }
     Box(
         modifier = Modifier
             .size(32.dp)
@@ -431,12 +438,14 @@ private fun WebCatalogueSmallAvatar(
         contentAlignment = Alignment.Center
     ) {
         if (avatarUrl.isNotBlank()) {
-            val painter = rememberAsyncImagePainter(
-                model = ImageRequest.Builder(context)
+            val request = remember(context, avatarUrl, avatarSizePx) {
+                ImageRequest.Builder(context)
                     .data(avatarUrl)
-                    .crossfade(true)
+                    .size(avatarSizePx, avatarSizePx)
+                    .crossfade(false)
                     .build()
-            )
+            }
+            val painter = rememberAsyncImagePainter(model = request)
             val isLoaded = painter.state is AsyncImagePainter.State.Success
             if (!isLoaded) {
                 Text(

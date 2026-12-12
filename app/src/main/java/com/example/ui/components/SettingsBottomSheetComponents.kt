@@ -108,6 +108,7 @@ class BottomSheetEntryState(
     shape: Shape,
     scrimColor: Color,
     dragHandle: (@Composable () -> Unit)?,
+    dismissEnabled: Boolean = true,
     content: @Composable ColumnScope.() -> Unit
 ) {
     var onDismissRequest by mutableStateOf(onDismissRequest)
@@ -117,6 +118,7 @@ class BottomSheetEntryState(
     var shape by mutableStateOf(shape)
     var scrimColor by mutableStateOf(scrimColor)
     var dragHandle by mutableStateOf(dragHandle)
+    var dismissEnabled by mutableStateOf(dismissEnabled)
     var content by mutableStateOf(content)
 }
 
@@ -164,6 +166,7 @@ fun UnifiedBottomSheetHost(
                     shape = entry.shape,
                     scrimColor = entry.scrimColor,
                     dragHandle = entry.dragHandle,
+                    dismissEnabled = entry.dismissEnabled,
                     useDialogWindow = false,
                     content = entry.content
                 )
@@ -187,6 +190,7 @@ fun UnifiedAnimatedBottomSheet(
     shape: Shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
     scrimColor: Color = Color.Black.copy(alpha = 0.65f),
     dragHandle: (@Composable () -> Unit)? = { SettingsBottomSheetDragHandle() },
+    dismissEnabled: Boolean = true,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val hostState = LocalBottomSheetHost.current
@@ -201,6 +205,7 @@ fun UnifiedAnimatedBottomSheet(
                 shape = shape,
                 scrimColor = scrimColor,
                 dragHandle = dragHandle,
+                dismissEnabled = dismissEnabled,
                 content = content
             )
         }
@@ -212,6 +217,7 @@ fun UnifiedAnimatedBottomSheet(
             entry.shape = shape
             entry.scrimColor = scrimColor
             entry.dragHandle = dragHandle
+            entry.dismissEnabled = dismissEnabled
             entry.content = content
         }
         DisposableEffect(hostState, entry) {
@@ -229,6 +235,7 @@ fun UnifiedAnimatedBottomSheet(
             shape = shape,
             scrimColor = scrimColor,
             dragHandle = dragHandle,
+            dismissEnabled = dismissEnabled,
             useDialogWindow = true,
             content = content
         )
@@ -244,11 +251,13 @@ private fun UnifiedAnimatedBottomSheetOverlay(
     shape: Shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
     scrimColor: Color = Color.Black.copy(alpha = 0.65f),
     dragHandle: (@Composable () -> Unit)? = { SettingsBottomSheetDragHandle() },
+    dismissEnabled: Boolean = true,
     useDialogWindow: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val latestOnDismiss by rememberUpdatedState(onDismissRequest)
+    val latestDismissEnabled by rememberUpdatedState(dismissEnabled)
     val transitionProgress = remember { Animatable(0f) }
     var dragOffsetPx by remember { mutableFloatStateOf(0f) }
     var sheetHeightPx by remember { mutableFloatStateOf(0f) }
@@ -265,7 +274,7 @@ private fun UnifiedAnimatedBottomSheetOverlay(
 
     val animateDismiss: () -> Unit = remember {
         {
-            if (!isDismissing) {
+            if (!isDismissing && latestDismissEnabled) {
                 isDismissing = true
                 scope.launch {
                     try {
@@ -285,7 +294,7 @@ private fun UnifiedAnimatedBottomSheetOverlay(
         { velocityY ->
             if (!isDismissing) {
                 val h = sheetHeightPx.coerceAtLeast(1f)
-                val shouldDismiss = dragOffsetPx > h * 0.24f || velocityY > 950f
+                val shouldDismiss = latestDismissEnabled && (dragOffsetPx > h * 0.24f || velocityY > 950f)
                 val startProgress = currentEffectiveProgress()
                 dragOffsetPx = 0f
                 if (shouldDismiss) {
@@ -311,7 +320,7 @@ private fun UnifiedAnimatedBottomSheetOverlay(
     val nestedScrollConnection = remember {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (isDismissing) return Offset.Zero
+                if (isDismissing || !latestDismissEnabled) return Offset.Zero
                 val deltaY = available.y
                 if (deltaY < 0f && dragOffsetPx > 0f) {
                     val newOffset = (dragOffsetPx + deltaY).coerceAtLeast(0f)
@@ -327,7 +336,7 @@ private fun UnifiedAnimatedBottomSheetOverlay(
                 available: Offset,
                 source: NestedScrollSource
             ): Offset {
-                if (isDismissing) return Offset.Zero
+                if (isDismissing || !latestDismissEnabled) return Offset.Zero
                 if (source == NestedScrollSource.UserInput && available.y > 0f) {
                     dragOffsetPx = (dragOffsetPx + available.y).coerceAtLeast(0f)
                     return Offset(0f, available.y)
@@ -353,7 +362,7 @@ private fun UnifiedAnimatedBottomSheetOverlay(
     }
 
     val draggableState = rememberDraggableState { delta ->
-        if (!isDismissing) {
+        if (!isDismissing && latestDismissEnabled) {
             dragOffsetPx = (dragOffsetPx + delta).coerceAtLeast(0f)
         }
     }
@@ -375,6 +384,7 @@ private fun UnifiedAnimatedBottomSheetOverlay(
                         .fillMaxSize()
                         .background(scrimColor.copy(alpha = scrimColor.alpha * effectiveProgress))
                         .clickable(
+                            enabled = latestDismissEnabled,
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                             onClick = { animateDismiss() }
@@ -399,6 +409,7 @@ private fun UnifiedAnimatedBottomSheetOverlay(
                         .draggable(
                             state = draggableState,
                             orientation = Orientation.Vertical,
+                            enabled = !isDismissing && latestDismissEnabled,
                             onDragStopped = { velocity -> settleAfterDrag(velocity) }
                         )
                         .clickable(
@@ -408,7 +419,7 @@ private fun UnifiedAnimatedBottomSheetOverlay(
                         )
                 ) {
                     BackHandler(enabled = true) {
-                        if (!isDismissing) {
+                        if (!isDismissing && latestDismissEnabled) {
                             animateDismiss()
                         }
                     }
@@ -425,11 +436,11 @@ private fun UnifiedAnimatedBottomSheetOverlay(
 
     if (useDialogWindow) {
         Dialog(
-            onDismissRequest = { animateDismiss() },
+            onDismissRequest = { if (latestDismissEnabled) animateDismiss() },
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
                 decorFitsSystemWindows = false,
-                dismissOnBackPress = true,
+                dismissOnBackPress = latestDismissEnabled,
                 dismissOnClickOutside = false
             )
         ) {
@@ -520,6 +531,7 @@ fun SettingsModalBottomSheet(
     trailingAction: (@Composable () -> Unit)? = null,
     showCloseButton: Boolean = true,
     showHeader: Boolean = true,
+    dismissEnabled: Boolean = true,
     contentPaddingHorizontal: Dp = SettingsTokens.PageGutter,
     content: @Composable ColumnScope.() -> Unit
 ) {
@@ -530,6 +542,7 @@ fun SettingsModalBottomSheet(
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         scrimColor = Color.Black.copy(alpha = if (colors.isLight) 0.40f else 0.65f),
         dragHandle = { SettingsBottomSheetDragHandle(colors = colors) },
+        dismissEnabled = dismissEnabled,
         modifier = modifier
     ) {
         val animatedDismiss = LocalBottomSheetDismiss.current ?: onDismissRequest
@@ -547,7 +560,7 @@ fun SettingsModalBottomSheet(
                     subtitle = subtitle,
                     leadingAction = leadingAction,
                     trailingAction = trailingAction,
-                    showCloseButton = showCloseButton,
+                    showCloseButton = showCloseButton && dismissEnabled,
                     onClose = animatedDismiss,
                     colors = colors
                 )

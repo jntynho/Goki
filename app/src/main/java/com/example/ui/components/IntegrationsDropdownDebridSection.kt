@@ -23,6 +23,7 @@ import com.example.network.debrid.RealDebridProvider
 import com.example.ui.theme.icons.AppIconRole
 import com.example.ui.theme.icons.appIcon
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -75,9 +76,17 @@ fun IntegrationsDropdownDebridSection(
     var isOrderDropdownExpanded by remember { mutableStateOf(false) }
     var showApiKey by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
+    var verifyJob by remember { mutableStateOf<Job?>(null) }
     var isVerifyingKey by remember(selectedService) { mutableStateOf(false) }
     var keyVerifyStatus by remember(selectedService, realDebridKey, torboxKey) {
         mutableStateOf<Pair<Boolean, String>?>(null)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            verifyJob?.cancel()
+            verifyJob = null
+        }
     }
 
     val activeKey = when (selectedService) {
@@ -86,6 +95,9 @@ fun IntegrationsDropdownDebridSection(
     }
 
     val onActiveKeyChange: (String) -> Unit = { newKey ->
+        verifyJob?.cancel()
+        verifyJob = null
+        isVerifyingKey = false
         when (selectedService) {
             DebridServiceOption.REAL_DEBRID -> onRealDebridKeyChange(newKey)
             DebridServiceOption.TORBOX -> onTorboxKeyChange(newKey)
@@ -161,6 +173,9 @@ fun IntegrationsDropdownDebridSection(
                                 }
                             },
                             onClick = {
+                                verifyJob?.cancel()
+                                verifyJob = null
+                                isVerifyingKey = false
                                 selectedService = option
                                 isServicesDropdownExpanded = false
                             },
@@ -232,15 +247,17 @@ fun IntegrationsDropdownDebridSection(
                             .clip(CircleShape)
                             .background(settingsColors.buttonContainer)
                             .clickable(enabled = !isVerifyingKey) {
+                                val requestService = selectedService
                                 val cleanKey = RealDebridProvider.sanitizeApiKey(activeKey)
                                 if (cleanKey.isEmpty()) {
                                     keyVerifyStatus = false to "Enter an API key first."
                                     return@clickable
                                 }
+                                verifyJob?.cancel()
                                 isVerifyingKey = true
                                 keyVerifyStatus = null
-                                coroutineScope.launch {
-                                    val result: Pair<Boolean, String> = if (selectedService == DebridServiceOption.REAL_DEBRID) {
+                                verifyJob = coroutineScope.launch {
+                                    val result: Pair<Boolean, String> = if (requestService == DebridServiceOption.REAL_DEBRID) {
                                         val st = RealDebridProvider.inspectAccountStatus(cleanKey)
                                         when {
                                             !st.isReachable -> false to "Connection error: ${st.errorMessage}"
@@ -262,23 +279,36 @@ fun IntegrationsDropdownDebridSection(
                                                     .header("Authorization", "Bearer $cleanKey")
                                                     .build()
                                                 val resp = NetworkClient.apiClient.newCall(req).await()
-                                                val body = resp.body?.string().orEmpty()
-                                                val code = resp.code
-                                                resp.close()
-                                                val json = runCatching { JSONObject(body) }.getOrNull()
-                                                val ok = code in 200..299 && json?.optBoolean("success", false) == true
-                                                if (ok) {
-                                                    val email = json?.optJSONObject("data")?.optString("email", "").orEmpty()
-                                                    true to if (email.isNotBlank()) "Connected ($email)" else "TorBox key verified"
-                                                } else {
-                                                    val detail = json?.optString("detail", "HTTP $code").orEmpty()
-                                                    false to "TorBox error: $detail"
+                                                resp.use {
+                                                    val body = it.body?.string().orEmpty()
+                                                    val code = it.code
+                                                    val json = runCatching { JSONObject(body) }.getOrNull()
+                                                    val ok = code in 200..299 && json?.optBoolean("success", false) == true
+                                                    if (ok) {
+                                                        val email = json?.optJSONObject("data")?.optString("email", "").orEmpty()
+                                                        true to if (email.isNotBlank()) "Connected ($email)" else "TorBox key verified"
+                                                    } else {
+                                                        val detail = json?.optString("detail", "HTTP $code").orEmpty()
+                                                        false to "TorBox error: $detail"
+                                                    }
                                                 }
-                                            }.getOrElse { false to "Network error: ${it.message}" }
+                                            }.getOrElse {
+                                                if (it is kotlinx.coroutines.CancellationException) throw it
+                                                false to "Network error: ${it.message}"
+                                            }
                                         }
                                     }
-                                    isVerifyingKey = false
-                                    keyVerifyStatus = result
+                                    val currentCleanKey = RealDebridProvider.sanitizeApiKey(
+                                        when (selectedService) {
+                                            DebridServiceOption.REAL_DEBRID -> realDebridKey
+                                            DebridServiceOption.TORBOX -> torboxKey
+                                        }
+                                    )
+                                    if (selectedService == requestService && currentCleanKey == cleanKey) {
+                                        isVerifyingKey = false
+                                        keyVerifyStatus = result
+                                    }
+                                    verifyJob = null
                                 }
                             }
                             .padding(horizontal = 16.dp, vertical = 10.dp)
@@ -356,11 +386,13 @@ fun IntegrationsDropdownDebridSection(
                     containerColor = settingsColors.cardContainer,
                     shape = RoundedCornerShape(18.dp)
                 ) {
-                    val priorityOptions = listOf(
-                        "AUTO" to "Auto (Instant cache)",
-                        "REAL_DEBRID_FIRST" to "Real-Debrid first",
-                        "TORBOX_FIRST" to "Torbox first"
-                    )
+                    val priorityOptions = remember {
+                        listOf(
+                            "AUTO" to "Auto (Instant cache)",
+                            "REAL_DEBRID_FIRST" to "Real-Debrid first",
+                            "TORBOX_FIRST" to "Torbox first"
+                        )
+                    }
                     priorityOptions.forEach { (key, label) ->
                         val isCurrentSelected = debridOrder == key ||
                             (key == "AUTO" && debridOrder != "REAL_DEBRID_FIRST" && debridOrder != "TORBOX_FIRST")

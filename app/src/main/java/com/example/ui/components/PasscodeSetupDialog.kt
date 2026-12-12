@@ -28,6 +28,7 @@ import com.example.ui.theme.LocalAccentColor
 import com.example.ui.theme.LocalVaultPalette
 import com.example.ui.theme.icons.AppIconRole
 import com.example.ui.theme.icons.appIcon
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -55,8 +56,8 @@ fun PasscodeSetupDialog(
     val haptic = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
 
-    // Steps state
-    var currentStep by remember {
+    // Steps state keyed by dialog mode so reused compositions never carry stale step state
+    var currentStep by remember(mode) {
         mutableStateOf(
             when (mode) {
                 PasscodeDialogMode.SETUP_NEW -> "ENTER_NEW"
@@ -67,17 +68,38 @@ fun PasscodeSetupDialog(
         )
     }
 
-    var firstEnteredPin by remember { mutableStateOf("") }
-    var currentPinInput by remember { mutableStateOf("") }
-    var isError by remember { mutableStateOf(false) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var firstEnteredPin by remember(mode) { mutableStateOf("") }
+    var currentPinInput by remember(mode) { mutableStateOf("") }
+    var isError by remember(mode) { mutableStateOf(false) }
+    var statusMessage by remember(mode) { mutableStateOf<String?>(null) }
     val shakeOffset = remember { Animatable(0f) }
+    var shakeJob by remember { mutableStateOf<Job?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            shakeJob?.cancel()
+            shakeJob = null
+        }
+    }
+
+    fun clearErrorState() {
+        if (isError || statusMessage != null) {
+            shakeJob?.cancel()
+            shakeJob = null
+            coroutineScope.launch { shakeOffset.snapTo(0f) }
+            currentPinInput = ""
+            isError = false
+            statusMessage = null
+        }
+    }
 
     fun triggerShake(msg: String) {
-        coroutineScope.launch {
+        shakeJob?.cancel()
+        shakeJob = coroutineScope.launch {
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             isError = true
             statusMessage = msg
+            shakeOffset.snapTo(0f)
             shakeOffset.animateTo(
                 targetValue = 0f,
                 animationSpec = keyframes {
@@ -96,6 +118,7 @@ fun PasscodeSetupDialog(
             currentPinInput = ""
             isError = false
             statusMessage = null
+            shakeJob = null
         }
     }
 
@@ -138,7 +161,10 @@ fun PasscodeSetupDialog(
     }
 
     fun onDigit(digit: String) {
-        if (currentPinInput.length < 4 && !isError) {
+        if (isError) {
+            clearErrorState()
+        }
+        if (currentPinInput.length < 4) {
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             val updated = currentPinInput + digit
             currentPinInput = updated
@@ -149,7 +175,12 @@ fun PasscodeSetupDialog(
     }
 
     fun onDel() {
-        if (currentPinInput.isNotEmpty() && !isError) {
+        if (isError) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            clearErrorState()
+            return
+        }
+        if (currentPinInput.isNotEmpty()) {
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             currentPinInput = currentPinInput.dropLast(1)
             statusMessage = null
@@ -245,12 +276,14 @@ fun PasscodeSetupDialog(
             Spacer(modifier = Modifier.height(24.dp))
 
             // Keypad matching AppLockScreen circular button style inside GroupedCard
-            val rows = listOf(
-                listOf("1", "2", "3"),
-                listOf("4", "5", "6"),
-                listOf("7", "8", "9"),
-                listOf("", "0", "DEL")
-            )
+            val rows = remember {
+                listOf(
+                    listOf("1", "2", "3"),
+                    listOf("4", "5", "6"),
+                    listOf("7", "8", "9"),
+                    listOf("", "0", "DEL")
+                )
+            }
 
             GroupedCard(
                 colors = settingsColors,
@@ -277,7 +310,8 @@ fun PasscodeSetupDialog(
                                                 .clickable(
                                                     interactionSource = remember { MutableInteractionSource() },
                                                     indication = ripple(bounded = true)
-                                                ) { onDel() },
+                                                ) { onDel() }
+                                                .testTag("dialog_keypad_del"),
                                             shape = CircleShape,
                                             color = keypadButtonBg
                                         ) {
